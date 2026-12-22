@@ -5,8 +5,15 @@
  *                                     ├─ IDで照合 →「照合結果」シート
  *   スキャンPDF → OCR →「帳票」シート ─┘
  *
- * 必要な設定: サービス「Drive API」v3 を追加（識別子は Drive のまま）
- * 最初に1回: initStocktake を実行（既存の「在庫」「履歴」シートには触りません）
+ * 照合のキーはIDだけ。IDごとに数量を合計し、「実数 − 帳票数」で過不足を出す。
+ * ハンディCSVのIDと数量以外の列（読取日時など）は照合に使わず、「元の値」に残す。
+ *
+ * 必要な設定: appsscript.json をこのリポジトリのものに置き換える。
+ * Drive API v3 と Docs API v1 が有効になり、権限は次の3つだけになる。
+ *   - このスプレッドシートの読み書き（spreadsheets.currentonly）
+ *   - メニューとサイドバーの表示（script.container.ui）
+ *   - このアプリが作ったファイルの操作（drive.file。OCRの一時ドキュメントにだけ使う）
+ * 外部へデータを送る処理（UrlFetchApp など）はなく、この権限ではできない。
  */
 
 const ST = {
@@ -26,8 +33,23 @@ const ST_HEAD = {
   [ST.IMPORTS]: ['日時', '種類', 'ファイル', '件数', 'ハッシュ'],
 };
 
+/** 文字列として書き込む列。数値や日付への自動変換を防ぎ、IDの先頭の0も残す */
+const ST_TEXT_COLS = {
+  [ST.COUNT]: [1, 4, 5],
+  [ST.SLIP]: [1, 2, 5, 6, 7],
+  [ST.RAW]: [1, 3, 4],
+  [ST.RESULT]: [1, 2, 7],
+  [ST.IMPORTS]: [2, 3, 5],
+};
+
+/** 状態（OK／要確認）を選ぶ列 */
+const ST_STATUS_COL = { [ST.COUNT]: 3, [ST.SLIP]: 4 };
+
 const ST_OK = 'OK';
 const ST_CHECK = '要確認';
+
+/** 1ファイルの上限。パネル側と同じ値にする */
+const ST_MAX_BYTES = 20 * 1024 * 1024;
 
 const ST_DEFAULTS = [
   ['IDの形式（正規表現）', '[A-Z]{1,4}-?\\d{3,10}|\\d{13}', 'A001、AB-1234、13桁JANなどに一致。自社のIDに合わせて狭めるほど誤検出が減ります'],
@@ -74,13 +96,7 @@ function initStocktake() {
     const head = ST_HEAD[name];
     s.getRange(1, 1, 1, head.length).setValues([head]).setFontWeight('bold');
     s.setFrozenRows(1);
-    // 先頭の0が消えないように、IDの列は文字列として扱う
-    const idCol = name === ST.RAW ? 3 : 1;
-    if (name !== ST.IMPORTS) s.getRange(1, idCol, s.getMaxRows(), 1).setNumberFormat('@');
-    if (name === ST.COUNT || name === ST.SLIP) {
-      const rule = SpreadsheetApp.newDataValidation().requireValueInList([ST_OK, ST_CHECK], true).build();
-      s.getRange(2, name === ST.COUNT ? 3 : 4, s.getMaxRows() - 1, 1).setDataValidation(rule);
-    }
+    stFormatRows_(s, name, 2, s.getMaxRows() - 1);
   });
 }
 
@@ -98,12 +114,12 @@ function stConfig_() {
     return n;
   };
   const pattern = get(0);
+  if (!pattern) throw new Error('IDの形式（正規表現）が空欄です');
   try {
-    new RegExp(pattern);
+    new RegExp(`^(?:${pattern})$`);
   } catch (e) {
     throw new Error('IDの形式（正規表現）に誤りがあります: ' + pattern);
   }
-  if (!pattern) throw new Error('IDの形式（正規表現）が空欄です');
   return {
     pattern,
     targets: get(1).split(/[,、\s]+/).map(stNormId_).filter(String),
@@ -118,21 +134,28 @@ function stConfig_() {
 /** @param {{name:string, base64:string}} file */
 function importHandyCsv(file) {
   return stLocked_(() => {
-    const bytes = Utilities.base64Decode(file.base64);
-    const hash = stGuardDuplicate_(bytes, file.name);
+    const { name, bytes } = stFile_(file);
+    const hash = stGuardDuplicate_(bytes);
     const cfg = stConfig_();
 
     const blob = Utilities.newBlob(bytes);
     let text = blob.getDataAsString('UTF-8');
     if (text.indexOf('\uFFFD') >= 0) text = blob.getDataAsString('Shift_JIS');
+    text = text.replace(/^\uFEFF/, '');
 
-    const parsed = stParseCount_(Utilities.parseCsv(text.replace(/^\uFEFF/, ''), stDelimiter_(text)), cfg);
+    let table;
+    try {
+      table = Utilities.parseCsv(text, stDelimiter_(text));
+    } catch (e) {
+      throw new Error('CSVとして読めませんでした。ハンディから出力したファイルか確認してください');
+    }
+    const parsed = stParseCount_(table, cfg);
     if (!parsed.rows.length) throw new Error('取り込める行がありません。「照合設定」のCSV列番号を確認してください');
 
-    stAppend_(ST.COUNT, parsed.rows.map(r => [r.id, r.qty, r.status, r.raw, file.name, r.line]));
-    stAppend_(ST.IMPORTS, [[new Date(), 'CSV', file.name, parsed.rows.length, hash]]);
+    stAppend_(ST.COUNT, parsed.rows.map(r => [r.id, r.qty, r.status, r.raw, name, r.line]));
+    stAppend_(ST.IMPORTS, [[new Date(), 'CSV', name, parsed.rows.length, hash]]);
     return {
-      name: file.name,
+      name,
       count: parsed.rows.length,
       check: parsed.rows.filter(r => r.status === ST_CHECK).length,
       note: parsed.header ? `1行目「${parsed.header}」は見出しとして除外` : '',
@@ -140,24 +163,26 @@ function importHandyCsv(file) {
   });
 }
 
-/** @param {{name:string, mime:string, base64:string}} file */
+/** @param {{name:string, base64:string}} file 種類はファイルの中身で判定する */
 function importSlipScan(file) {
   return stLocked_(() => {
-    const bytes = Utilities.base64Decode(file.base64);
-    const hash = stGuardDuplicate_(bytes, file.name);
+    const { name, bytes } = stFile_(file);
+    const mime = stSniffMime_(bytes);
+    if (!mime) throw new Error('PDF・JPEG・PNG・GIF 以外は取り込めません（拡張子ではなく中身で判定しています）');
+    const hash = stGuardDuplicate_(bytes);
     const cfg = stConfig_();
 
-    const lines = stOcrLines_(Utilities.newBlob(bytes, file.mime, file.name));
+    const lines = stOcrLines_(Utilities.newBlob(bytes, mime, name));
     if (!lines.length) throw new Error('文字を読み取れませんでした。解像度や向きを確認してください');
 
     const parsed = stParseSlip_(lines, cfg);
-    stAppend_(ST.RAW, lines.map((t, i) => [file.name, i + 1, parsed.lineIds[i].join(' / '), t]));
-    stAppend_(ST.SLIP, parsed.rows.map(r => [r.id, r.name, r.qty, r.status, r.source, file.name, r.note]));
+    stAppend_(ST.RAW, lines.map((t, i) => [name, i + 1, parsed.lineIds[i].join(' / '), t]));
+    stAppend_(ST.SLIP, parsed.rows.map(r => [r.id, r.name, r.qty, r.status, r.source, name, r.note]));
     if (parsed.rows.length) {
-      stAppend_(ST.IMPORTS, [[new Date(), '帳票', file.name, parsed.rows.length, hash]]);
+      stAppend_(ST.IMPORTS, [[new Date(), '帳票', name, parsed.rows.length, hash]]);
     }
     return {
-      name: file.name,
+      name,
       count: parsed.rows.length,
       check: parsed.rows.filter(r => r.status === ST_CHECK).length,
       note: parsed.rows.length
@@ -177,15 +202,14 @@ function runReconcile() {
     if (!slips.length) throw new Error('帳票がまだ取り込まれていません');
 
     const rows = stReconcile_(slips, counts, cfg.targets);
-    const sheet = stSheet_(ST.RESULT);
     stClear_(ST.RESULT);
+    stAppend_(ST.RESULT, rows.map(r => [r.id, r.name, r.book, r.actual, r.diff, r.verdict, r.note]));
+    const sheet = stSheet_(ST.RESULT);
     if (rows.length) {
-      const range = sheet.getRange(2, 1, rows.length, 7);
-      range.setValues(rows.map(r => [stSafe_(r.id), stSafe_(r.name), r.book, r.actual, r.diff, r.verdict, r.note]));
-      range.setBackgrounds(rows.map(r => Array(7).fill(ST_COLORS[r.verdict] || null)));
+      sheet.getRange(2, 1, rows.length, 7).setBackgrounds(rows.map(r => Array(7).fill(ST_COLORS[r.verdict] || null)));
     }
     sheet.activate();
-    return stSummary_(rows);
+    return Object.assign(stSummary_(rows), { targets: cfg.targets });
   });
 }
 
@@ -195,7 +219,9 @@ function startNewStocktake() {
     let archived = '';
     if (stRows_(ST.RESULT).length) {
       const ss = SpreadsheetApp.getActiveSpreadsheet();
-      archived = '結果_' + Utilities.formatDate(new Date(), ss.getSpreadsheetTimeZone(), 'yyyyMMdd_HHmmss');
+      const base = '結果_' + Utilities.formatDate(new Date(), ss.getSpreadsheetTimeZone(), 'yyyyMMdd_HHmmss');
+      archived = base;
+      for (let n = 2; ss.getSheetByName(archived); n++) archived = `${base}_${n}`;
       stSheet_(ST.RESULT).copyTo(ss).setName(archived);
     }
     [ST.COUNT, ST.SLIP, ST.RAW, ST.RESULT, ST.IMPORTS].forEach(stClear_);
@@ -205,23 +231,63 @@ function startNewStocktake() {
 
 /** パネルを開いたときの現在の状態 */
 function getStocktakeStatus() {
-  const files = stRows_(ST.IMPORTS).map(r => ({ kind: r[1], name: r[2], count: r[3] }));
+  const files = stRows_(ST.IMPORTS).map(r => ({ kind: r[1], name: String(r[2]), count: r[3] }));
   return {
     csv: files.filter(f => f.kind === 'CSV'),
     slip: files.filter(f => f.kind === '帳票'),
   };
 }
 
+/** このアプリのシートだけを表示する */
 function showStocktakeSheet(name) {
+  if (!Object.values(ST).includes(name)) throw new Error('このアプリのシートではありません');
   stSheet_(name).activate();
+}
+
+// ───────────────────────── 受け取ったファイルの確認 ─────────────────────────
+
+/** パネルから届いたファイルを確かめ、表示用の名前とバイト列を返す */
+function stFile_(file) {
+  if (!file || typeof file.base64 !== 'string') throw new Error('ファイルを受け取れませんでした');
+  // 制御文字と、表示を偽装できる方向制御文字を取り除く
+  const name = String(file.name || '')
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\uFEFF]/g, '')
+    .trim()
+    .slice(0, 120) || '（名前なし）';
+  const tooLarge = '20MBを超えています。分割してください';
+  if (file.base64.length > Math.ceil(ST_MAX_BYTES / 3) * 4) throw new Error(tooLarge);
+  let bytes;
+  try {
+    bytes = Utilities.base64Decode(file.base64);
+  } catch (e) {
+    throw new Error('ファイルを読めませんでした');
+  }
+  if (!bytes.length) throw new Error('空のファイルです');
+  if (bytes.length > ST_MAX_BYTES) throw new Error(tooLarge);
+  return { name, bytes };
+}
+
+/** 中身の先頭からファイルの種類を判定する。PDF・JPEG・PNG・GIF 以外は空文字 */
+function stSniffMime_(bytes) {
+  const at = i => (i < bytes.length ? bytes[i] & 0xff : -1);
+  const has = (sig, from) => sig.every((v, k) => at(from + k) === v);
+  if (has([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0)) return 'image/png';
+  if (has([0xff, 0xd8, 0xff], 0)) return 'image/jpeg';
+  if (has([0x47, 0x49, 0x46, 0x38], 0)) return 'image/gif';
+  // PDFは先頭1024バイト以内に「%PDF-」があればよい（前に余分なバイトが付くことがある）
+  const pdf = [0x25, 0x50, 0x44, 0x46, 0x2d];
+  for (let i = 0; i <= Math.min(1024, bytes.length - pdf.length); i++) {
+    if (has(pdf, i)) return 'application/pdf';
+  }
+  return '';
 }
 
 // ───────────────────────── OCR ─────────────────────────
 
-/** PDFや画像をGoogleドキュメントに変換して行の配列を返す。変換後の一時ファイルはゴミ箱へ */
+/** PDFや画像をGoogleドキュメントに変換して行の配列を返す。一時ドキュメントは読み終えたら削除する */
 function stOcrLines_(blob) {
-  if (typeof Drive === 'undefined') {
-    throw new Error('Apps Scriptの「サービス ＋」から Drive API（v3）を追加してください');
+  if (typeof Drive === 'undefined' || typeof Docs === 'undefined') {
+    throw new Error('Drive API と Docs API が有効になっていません。appsscript.json を置き換えてください');
   }
   const doc = Drive.Files.create(
     { name: 'OCR一時_' + blob.getName(), mimeType: 'application/vnd.google-apps.document' },
@@ -229,33 +295,56 @@ function stOcrLines_(blob) {
     { ocrLanguage: 'ja', fields: 'id' }
   );
   try {
-    return stDocLines_(DocumentApp.openById(doc.id).getBody());
+    return stDocLines_(Docs.Documents.get(doc.id));
   } finally {
-    DriveApp.getFileById(doc.id).setTrashed(true);
+    stDeleteTemp_(doc.id, blob.getName());
   }
 }
 
-/** 本文を上から順に行にする。表は1行ぶんのセルをタブでつなぐ */
-function stDocLines_(body) {
-  const lines = [];
-  for (let i = 0; i < body.getNumChildren(); i++) {
-    const el = body.getChild(i);
-    const type = el.getType();
-    if (type === DocumentApp.ElementType.TABLE) {
-      const table = el.asTable();
-      for (let r = 0; r < table.getNumRows(); r++) {
-        const row = table.getRow(r);
-        const cells = [];
-        for (let c = 0; c < row.getNumCells(); c++) {
-          cells.push(row.getCell(c).getText().replace(/\s+/g, ' ').trim());
-        }
-        lines.push(cells.join('\t'));
-      }
-    } else if (type === DocumentApp.ElementType.PARAGRAPH || type === DocumentApp.ElementType.LIST_ITEM) {
-      lines.push(...el.getText().split(/[\r\n\v]+/));
+/** 一時ドキュメントを完全に削除する。できなければゴミ箱へ移す。どちらもできなければ取込みを止めて知らせる */
+function stDeleteTemp_(id, name) {
+  try {
+    Drive.Files.remove(id);
+  } catch (e) {
+    try {
+      Drive.Files.update({ trashed: true }, id);
+    } catch (e2) {
+      throw new Error(`一時ドキュメント「OCR一時_${name}」を削除できませんでした。Googleドライブから手動で削除してください`);
     }
   }
+}
+
+/**
+ * Docs API のドキュメントを上から順に行にする。表は1行ぶんのセルをタブでつなぐ
+ * @param {{body?: {content?: Object[]}}} doc Docs.Documents.get の戻り値
+ */
+function stDocLines_(doc) {
+  const lines = [];
+  (((doc || {}).body || {}).content || []).forEach(el => {
+    if (el.table) {
+      (el.table.tableRows || []).forEach(row => {
+        lines.push((row.tableCells || []).map(c => stDocText_(c.content).replace(/\s+/g, ' ').trim()).join('\t'));
+      });
+    } else if (el.paragraph) {
+      lines.push(...stDocText_([el]).split(/[\r\n\v]+/));
+    }
+  });
   return lines.map(s => s.trim()).filter(String);
+}
+
+/** 段落と表（入れ子を含む）の文字をつなげて返す */
+function stDocText_(content) {
+  return (content || []).map(el => {
+    if (el.paragraph) {
+      return (el.paragraph.elements || []).map(p => (p.textRun && p.textRun.content) || '').join('');
+    }
+    if (el.table) {
+      return (el.table.tableRows || [])
+        .map(row => (row.tableCells || []).map(c => stDocText_(c.content)).join(' '))
+        .join('\n');
+    }
+    return '';
+  }).join('');
 }
 
 // ───────────────────────── 読み取りと照合のロジック（シートに依存しない） ─────────────────────────
@@ -290,6 +379,7 @@ function stDelimiter_(text) {
   return first.indexOf('\t') >= 0 ? '\t' : first.indexOf(',') < 0 && first.indexOf(';') >= 0 ? ';' : ',';
 }
 
+/** CSVからIDと数量だけを取り出す。ほかの列は照合に使わない */
 function stParseCount_(table, cfg) {
   const full = new RegExp(`^(?:${cfg.pattern})$`);
   const rows = [];
@@ -402,7 +492,7 @@ function stLookalike_(id) {
     .replace(/Z/g, '2').replace(/S/g, '5').replace(/B/g, '8').replace(/G/g, '6');
 }
 
-/** 差異 = 実数 − 帳票数（マイナスが不足） */
+/** IDをキーに集計する。差異 = 実数 − 帳票数（マイナスが不足） */
 function stReconcile_(slips, counts, targets) {
   const map = new Map();
   const add = (side, rec) => {
@@ -492,13 +582,25 @@ function stRows_(name) {
   return last < 2 ? [] : s.getRange(2, 1, last - 1, s.getLastColumn()).getValues();
 }
 
+/** シートの末尾に行を足す。足りない行は増やし、増やした行にも書式をつける */
 function stAppend_(name, rows) {
   if (!rows.length) return;
   const s = stSheet_(name);
   const start = s.getLastRow() + 1;
   const short = start + rows.length - 1 - s.getMaxRows();
   if (short > 0) s.insertRowsAfter(s.getMaxRows(), short);
+  stFormatRows_(s, name, start, rows.length);
   s.getRange(start, 1, rows.length, rows[0].length).setValues(rows.map(r => r.map(stSafe_)));
+}
+
+/** 文字列の列は書式を「書式なしテキスト」に、状態の列は OK／要確認 の選択式にする */
+function stFormatRows_(sheet, name, start, count) {
+  if (count < 1) return;
+  (ST_TEXT_COLS[name] || []).forEach(col => sheet.getRange(start, col, count, 1).setNumberFormat('@'));
+  if (ST_STATUS_COL[name]) {
+    const rule = SpreadsheetApp.newDataValidation().requireValueInList([ST_OK, ST_CHECK], true).build();
+    sheet.getRange(start, ST_STATUS_COL[name], count, 1).setDataValidation(rule);
+  }
 }
 
 function stClear_(name) {
@@ -507,22 +609,28 @@ function stClear_(name) {
   if (last > 1) s.getRange(2, 1, last - 1, s.getLastColumn()).clearContent().setBackground(null);
 }
 
-/** CSVやOCRの文字列が数式として実行されるのを防ぐ */
+/**
+ * CSVやOCRの文字列が数式として実行されるのを防ぐ。
+ * = + - @（全角も）、空白、' で始まる文字列は、先頭に ' を付けて文字列として書き込む
+ */
 function stSafe_(v) {
-  return typeof v === 'string' && /^[=+]/.test(v) ? "'" + v : v;
+  return typeof v === 'string' && /^[=+\-@'＝＋－＠\s]/.test(v) ? "'" + v : v;
 }
 
-/** 同じ中身のファイルを二重に数えない */
-function stGuardDuplicate_(bytes, name) {
-  const hash = Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, bytes));
+/** 同じ中身のファイルを二重に数えない（SHA-256で比較） */
+function stGuardDuplicate_(bytes) {
+  const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, bytes);
+  let hex = '';
+  for (let i = 0; i < digest.length; i++) hex += ((digest[i] & 0xff) + 0x100).toString(16).slice(1);
+  const hash = 'sha256:' + hex;
   const dup = stRows_(ST.IMPORTS).find(r => r[4] === hash);
-  if (dup) throw new Error(`${name} は取込み済みのファイル（${dup[2]}）と中身が同じため、取り込みませんでした`);
+  if (dup) throw new Error(`取込み済みのファイル（${dup[2]}）と中身が同じため、取り込みませんでした`);
   return hash;
 }
 
 function stLocked_(fn) {
   const lock = LockService.getDocumentLock();
-  lock.waitLock(30000);
+  if (!lock.tryLock(30000)) throw new Error('ほかの人が操作中です。しばらくしてから、もう一度お試しください');
   try {
     const result = fn();
     SpreadsheetApp.flush();

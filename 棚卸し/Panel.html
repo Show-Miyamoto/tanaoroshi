@@ -38,8 +38,8 @@
 </section>
 <section>
   <h2>2. スキャンした帳票</h2>
-  <p>PDF・JPG・PNG。1ファイル2MB以下がおすすめです。</p>
-  <label class="pick">帳票を選ぶ<input type="file" id="slip" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/*" multiple></label>
+  <p>PDF・JPG・PNG・GIF。1ファイル2MB以下がおすすめです。</p>
+  <label class="pick">帳票を選ぶ<input type="file" id="slip" accept=".pdf,.jpg,.jpeg,.png,.gif,application/pdf,image/jpeg,image/png,image/gif" multiple></label>
   <ul id="slipList" aria-live="polite"></ul>
   <button class="link" data-sheet="帳票">帳票シートで「要確認」を直す</button>
 </section>
@@ -83,8 +83,6 @@
     r.readAsDataURL(file);
   });
 
-  const mimeOf = f => f.type || (/\.pdf$/i.test(f.name) ? 'application/pdf' : /\.png$/i.test(f.name) ? 'image/png' : 'image/jpeg');
-
   function wire(input, list, fn) {
     $(input).addEventListener('change', () => busy(async () => {
       const files = [...$(input).files];
@@ -93,7 +91,8 @@
         try {
           if (!f.size) throw new Error('空のファイルです');
           if (f.size > 20 * 1024 * 1024) throw new Error('20MBを超えています。分割してください');
-          const r = await call(fn, { name: f.name, mime: mimeOf(f), base64: await toBase64(f) });
+          // ファイルの種類はサーバー側で中身から判定する
+          const r = await call(fn, { name: f.name, base64: await toBase64(f) });
           li.textContent = `${r.name}：${r.count}件` + (r.check ? `（要確認 ${r.check}件）` : '') + (r.note ? '。' + r.note : '');
           li.className = r.check || !r.count ? 'warn' : '';
         } catch (e) {
@@ -113,6 +112,13 @@
     try {
       const r = await call('runReconcile');
       box.textContent = '';
+      // 照合対象IDで絞っているときは、全件ではないことをはっきり示す
+      if (r.targets && r.targets.length) {
+        const p = document.createElement('p');
+        p.className = 'warn';
+        p.textContent = `照合対象ID（${r.targets.join(', ')}）だけを照合しました。全件に戻すときは「照合設定」の照合対象IDを空欄にしてください。`;
+        box.appendChild(p);
+      }
       const t = document.createElement('table');
       r.verdicts.concat({ label: '合計', count: r.total }).forEach(v => {
         const tr = t.insertRow();
