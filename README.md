@@ -1,4 +1,3 @@
-[README.md](https://github.com/user-attachments/files/36685678/README.md)
 # 棚卸照合アプリ（Google Apps Script）
 
 ハンディターミナルのCSVと、スキャンした帳票（PDF・画像）をIDで照合し、商品の過不足をGoogleスプレッドシートに一覧表示するアプリです。
