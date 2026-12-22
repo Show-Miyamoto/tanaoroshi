@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<base target="_top">
+<meta charset="utf-8">
+<style>
+  :root { --ink:#1f2a30; --sub:#5b6a72; --line:#d5dde1; --main:#0b6b5d; --bad:#a3291f; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:14px; font:14px/1.6 "Hiragino Sans","Noto Sans JP",Meiryo,sans-serif; color:var(--ink); }
+  section { padding:0 0 16px; margin:0 0 16px; border-bottom:1px solid var(--line); }
+  h2 { font-size:15px; margin:0 0 2px; }
+  p { margin:0 0 8px; color:var(--sub); font-size:12px; }
+  button, .pick { font:inherit; border-radius:6px; cursor:pointer; min-height:40px; width:100%; }
+  .pick { display:flex; align-items:center; justify-content:center; border:1px solid var(--main); color:var(--main); font-weight:600; }
+  .pick:focus-within, button:focus-visible { outline:3px solid #8fcabf; outline-offset:1px; }
+  .pick input { position:absolute; opacity:0; width:1px; height:1px; }
+  .main { background:var(--main); border:0; color:#fff; font-weight:700; }
+  .link { background:none; border:0; color:var(--main); text-decoration:underline; text-align:left; padding:0; min-height:32px; }
+  .danger { color:var(--bad); }
+  ul { list-style:none; margin:8px 0 0; padding:0; font-size:12px; }
+  li { padding:5px 0; border-top:1px solid #edf1f3; overflow-wrap:anywhere; }
+  .err { color:var(--bad); }
+  .warn { color:#805500; }
+  table { width:100%; border-collapse:collapse; margin-top:10px; }
+  td { padding:5px 2px; border-top:1px solid #edf1f3; }
+  td:last-child { text-align:right; font-variant-numeric:tabular-nums; font-weight:700; }
+  body.busy button, body.busy .pick { opacity:.5; pointer-events:none; }
+  #confirm { margin-top:6px; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<section>
+  <h2>1. ハンディのCSV</h2>
+  <p>複数選べます。同じIDは合計します。</p>
+  <label class="pick">CSVを選ぶ<input type="file" id="csv" accept=".csv,.txt,.tsv,text/csv" multiple></label>
+  <ul id="csvList" aria-live="polite"></ul>
+</section>
+<section>
+  <h2>2. スキャンした帳票</h2>
+  <p>PDF・JPG・PNG。1ファイル2MB以下がおすすめです。</p>
+  <label class="pick">帳票を選ぶ<input type="file" id="slip" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/*" multiple></label>
+  <ul id="slipList" aria-live="polite"></ul>
+  <button class="link" data-sheet="帳票">帳票シートで「要確認」を直す</button>
+</section>
+<section>
+  <h2>3. 照合</h2>
+  <p>直したあとは、もう一度押すと結果が更新されます。</p>
+  <button class="main" id="run">照合する</button>
+  <div id="result" aria-live="polite"></div>
+</section>
+<button class="link" data-sheet="照合設定">照合設定を開く</button>
+<button class="link danger" id="reset">新しい棚卸を始める</button>
+<div id="confirm" hidden>
+  <p>取り込んだデータを消去します。照合結果は日時付きのシートに残ります。</p>
+  <button class="link danger" id="resetYes">消去して始める</button>
+  <button class="link" id="resetNo">やめる</button>
+</div>
+
+<script>
+  const $ = id => document.getElementById(id);
+  const call = (fn, ...args) => new Promise((ok, ng) =>
+    google.script.run.withSuccessHandler(ok).withFailureHandler(ng)[fn](...args));
+  const msg = e => String(e && e.message || e).replace(/^(Exception|Error): /, '');
+
+  function item(list, text, cls) {
+    const li = document.createElement('li');
+    li.textContent = text;
+    if (cls) li.className = cls;
+    $(list).appendChild(li);
+    return li;
+  }
+
+  async function busy(fn) {
+    document.body.classList.add('busy');
+    try { return await fn(); } finally { document.body.classList.remove('busy'); }
+  }
+
+  const toBase64 = file => new Promise((ok, ng) => {
+    const r = new FileReader();
+    r.onload = () => ok(r.result.slice(r.result.indexOf(',') + 1));
+    r.onerror = () => ng(new Error('ファイルを読めませんでした'));
+    r.readAsDataURL(file);
+  });
+
+  const mimeOf = f => f.type || (/\.pdf$/i.test(f.name) ? 'application/pdf' : /\.png$/i.test(f.name) ? 'image/png' : 'image/jpeg');
+
+  function wire(input, list, fn) {
+    $(input).addEventListener('change', () => busy(async () => {
+      const files = [...$(input).files];
+      for (const f of files) {
+        const li = item(list, f.name + '：取込み中…');
+        try {
+          if (!f.size) throw new Error('空のファイルです');
+          if (f.size > 20 * 1024 * 1024) throw new Error('20MBを超えています。分割してください');
+          const r = await call(fn, { name: f.name, mime: mimeOf(f), base64: await toBase64(f) });
+          li.textContent = `${r.name}：${r.count}件` + (r.check ? `（要確認 ${r.check}件）` : '') + (r.note ? '。' + r.note : '');
+          li.className = r.check || !r.count ? 'warn' : '';
+        } catch (e) {
+          li.textContent = `${f.name}：${msg(e)}`;
+          li.className = 'err';
+        }
+      }
+      $(input).value = '';
+    }));
+  }
+  wire('csv', 'csvList', 'importHandyCsv');
+  wire('slip', 'slipList', 'importSlipScan');
+
+  $('run').addEventListener('click', () => busy(async () => {
+    const box = $('result');
+    box.textContent = '照合中…';
+    try {
+      const r = await call('runReconcile');
+      box.textContent = '';
+      const t = document.createElement('table');
+      r.verdicts.concat({ label: '合計', count: r.total }).forEach(v => {
+        const tr = t.insertRow();
+        tr.insertCell().textContent = v.label;
+        tr.insertCell().textContent = v.count;
+      });
+      box.appendChild(t);
+    } catch (e) {
+      box.textContent = msg(e);
+      box.className = 'err';
+      return;
+    }
+    box.className = '';
+  }));
+
+  document.querySelectorAll('[data-sheet]').forEach(b =>
+    b.addEventListener('click', () => call('showStocktakeSheet', b.dataset.sheet)));
+
+  $('reset').addEventListener('click', () => { $('confirm').hidden = false; });
+  $('resetNo').addEventListener('click', () => { $('confirm').hidden = true; });
+  $('resetYes').addEventListener('click', () => busy(async () => {
+    try {
+      const name = await call('startNewStocktake');
+      $('csvList').textContent = $('slipList').textContent = '';
+      $('result').className = '';
+      $('result').textContent = name ? `前回の結果を「${name}」に残しました` : '';
+      $('confirm').hidden = true;
+    } catch (e) { $('result').textContent = msg(e); $('result').className = 'err'; }
+  }));
+
+  call('getStocktakeStatus').then(s => {
+    s.csv.forEach(f => item('csvList', `${f.name}：${f.count}件`));
+    s.slip.forEach(f => item('slipList', `${f.name}：${f.count}件`));
+  }).catch(e => item('csvList', msg(e), 'err'));
+</script>
+</body>
+</html>
