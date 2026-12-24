@@ -56,7 +56,7 @@
 </section>
 <section>
   <h2>3. 照合</h2>
-  <p>取り込んだすべてのIDを照合します。データを直したら、もう一度押してください。</p>
+  <p>取り込んだすべてのIDを照合します。データを直したら、もう一度押してください。失敗したときは、前の結果があれば残し、なければ取り込んだデータを消して最初の状態に戻します。</p>
   <button class="main" id="run">照合する</button>
   <div id="result" aria-live="polite"></div>
 </section>
@@ -69,8 +69,8 @@
 
 <dialog id="ask" aria-labelledby="askText">
   <p id="askText"></p>
-  <button class="fill" id="askYes">消す</button>
-  <button class="plain" id="askNo" autofocus>やめる</button>
+  <button class="fill" id="askYes"></button>
+  <button class="plain" id="askNo" autofocus></button>
 </dialog>
 
 <script>
@@ -121,10 +121,12 @@
     $('result').className = cls || '';
   }
 
-  /** 消す前の確認。「消す」を押したときだけ true */
-  const ask = text => new Promise(ok => {
+  /** データが消える操作の前の確認。赤いボタンを押したときだけ true */
+  const ask = (text, yes = '消す', no = 'やめる') => new Promise(ok => {
     const d = $('ask');
     $('askText').textContent = text;
+    $('askYes').textContent = yes;
+    $('askNo').textContent = no;
     d.returnValue = '';
     d.addEventListener('close', () => ok(d.returnValue === 'yes'), { once: true });
     d.showModal();
@@ -171,7 +173,8 @@
           if (f.size > 20 * 1024 * 1024) throw new Error('20MBを超えています。分割してください');
           // ファイルの種類はサーバー側で中身から判定する
           const r = await call(k.fn, { name: f.name, base64: await toBase64(f) });
-          fill(li, kind, `${r.name}：${r.count}件` + (r.note ? '。' + r.note : ''), r.warn ? 'warn' : '', r.count ? r.name : '');
+          fill(li, kind, `${r.name}：${r.count}件` + (r.note ? '。' + r.note : ''), r.warn ? 'warn' : '',
+            r.count && !r.reused ? r.name : ''); // 取込み済みなら「消す」は元の行にある
         } catch (e) {
           fill(li, kind, `${f.name}：${msg(e)}`, 'err');
         }
@@ -180,7 +183,15 @@
     }));
   });
 
-  $('run').addEventListener('click', () => busy(async () => {
+  $('run').addEventListener('click', async () => {
+    const missing = Object.values(KINDS).filter(k => !$(k.list).querySelector('button')).map(k => k.label);
+    if (missing.length === 1 && !await ask(
+      `${missing[0]}がまだ取り込まれていません。\nこのまま照合して失敗すると、前の照合結果がない場合は、取り込んだデータがすべて消えます。`,
+      '照合する')) return;
+    await busy(reconcile);
+  });
+
+  async function reconcile() {
     const box = $('result');
     box.textContent = '照合中…';
     try {
@@ -201,12 +212,13 @@
       });
       box.appendChild(t);
     } catch (e) {
-      box.textContent = msg(e);
-      box.className = 'err';
+      showMessage(msg(e), 'err');
+      // 失敗すると取込みデータが消えることがあるので、一覧を今の状態に合わせる
+      await call('getStocktakeStatus').then(showFiles, () => {});
       return;
     }
     box.className = '';
-  }));
+  }
 
   document.querySelectorAll('[data-sheet]').forEach(b =>
     b.addEventListener('click', () => call('showStocktakeSheet', b.dataset.sheet)));
@@ -222,7 +234,19 @@
     });
   });
 
-  call('getStocktakeStatus').then(showFiles).catch(e => showMessage(msg(e), 'err'));
+  /** 開いたとき、照合されずに残っている取込みデータがあれば、消すか続けるかを選んでもらう */
+  async function start() {
+    const s = await call('getStocktakeStatus');
+    showFiles(s);
+    if (s.done || !(s.csv.length || s.slip.length)) return;
+    if (!await ask('照合されていない取込みデータが残っています。\nハンディと帳票のデータを両方消して、最初から始めますか？作業の途中なら「続ける」を選んでください。', '消す', '続ける')) return;
+    await busy(async () => {
+      await call('startNewStocktake');
+      showFiles({ csv: [], slip: [] });
+      showMessage('すべて消しました。');
+    });
+  }
+  start().catch(e => showMessage(msg(e), 'err'));
 </script>
 </body>
 </html>

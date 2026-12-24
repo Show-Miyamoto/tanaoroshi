@@ -9,6 +9,11 @@
  * 取り込んだIDはすべて照合する。読み取りがあやしい行も除外せず、備考で知らせる。
  * ハンディCSVのIDと数量以外の列（読取日時など）は照合に使わず、「元の値」に残す。
  *
+ * 照合はデータベースのトランザクションのように扱う。
+ *   - 成功したら確定：「照合結果」を書き、取込みデータも残す
+ *   - 失敗して、前の照合結果がある：結果も取込みデータもそのまま残す
+ *   - 失敗して、照合結果がない：ハンディと帳票の取込みデータを両方消し、最初の状態に戻す
+ *
  * 必要な設定: appsscript.json をこのリポジトリのものに置き換える。
  * Drive API v3 と Docs API v1 が有効になり、権限は次の3つだけになる。
  *   - このスプレッドシートの読み書き（spreadsheets.currentonly）
@@ -140,7 +145,9 @@ function stConfig_() {
 function importHandyCsv(file) {
   return stLocked_(() => {
     const { name: original, bytes } = stFile_(file);
-    const hash = stGuardDuplicate_(bytes);
+    const hash = stHash_(bytes);
+    const reused = stReuse_('CSV', hash);
+    if (reused) return reused;
     const name = stUniqueName_('CSV', original);
     const cfg = stConfig_();
 
@@ -181,7 +188,9 @@ function importSlipScan(file) {
     const { name: original, bytes } = stFile_(file);
     const mime = stSniffMime_(bytes);
     if (!mime) throw new Error('PDF・JPEG・PNG・GIF 以外は取り込めません（拡張子ではなく中身で判定しています）');
-    const hash = stGuardDuplicate_(bytes);
+    const hash = stHash_(bytes);
+    const reused = stReuse_('帳票', hash);
+    if (reused) return reused;
     const name = stUniqueName_('帳票', original);
     const cfg = stConfig_();
 
@@ -206,24 +215,28 @@ function importSlipScan(file) {
   });
 }
 
-/** 照合して「照合結果」を書き直す */
+/** 照合して「照合結果」を書き直す。失敗したら stRollback_ で元に戻す */
 function runReconcile() {
   return stLocked_(() => {
-    const cfg = stConfig_();
-    const counts = stRows_(ST.COUNT).map(r => ({ id: r[0], qty: r[1] }));
-    const slips = stRows_(ST.SLIP).map(r => ({ id: r[0], name: r[1], qty: r[2], note: r[5] }));
-    if (!counts.length) throw new Error('ハンディのCSVがまだ取り込まれていません');
-    if (!slips.length) throw new Error('帳票がまだ取り込まれていません');
+    const before = stRows_(ST.RESULT);
+    let writing = false;
+    try {
+      const cfg = stConfig_();
+      const counts = stRows_(ST.COUNT).map(r => ({ id: r[0], qty: r[1] }));
+      const slips = stRows_(ST.SLIP).map(r => ({ id: r[0], name: r[1], qty: r[2], note: r[5] }));
+      if (!counts.length) throw new Error('ハンディのCSVがまだ取り込まれていません');
+      if (!slips.length) throw new Error('帳票がまだ取り込まれていません');
+      const rows = stReconcile_(slips, counts, cfg);
+      if (!rows.length) throw new Error('照合できるIDがありません');
 
-    const rows = stReconcile_(slips, counts, cfg);
-    stClear_(ST.RESULT);
-    stAppend_(ST.RESULT, rows.map(r => [r.id, r.name, r.book, r.actual, r.diff, r.verdict, r.note]));
-    const sheet = stSheet_(ST.RESULT);
-    if (rows.length) {
-      sheet.getRange(2, 1, rows.length, 7).setBackgrounds(rows.map(r => Array(7).fill(ST_COLORS[r.verdict] || null)));
+      writing = true;
+      stWriteResult_(rows.map(r => [r.id, r.name, r.book, r.actual, r.diff, r.verdict, r.note]));
+      SpreadsheetApp.flush(); // 書き込みの失敗をここで見つける
+      stSheet_(ST.RESULT).activate();
+      return Object.assign(stSummary_(rows), { targets: cfg.targets });
+    } catch (e) {
+      throw new Error(`${String((e && e.message) || e)}。${stRollback_(before, writing)}`);
     }
-    sheet.activate();
-    return Object.assign(stSummary_(rows), { targets: cfg.targets });
   });
 }
 
@@ -231,7 +244,7 @@ function runReconcile() {
 function startNewStocktake() {
   return stLocked_(() => {
     const archived = stArchiveResult_();
-    [ST.COUNT, ST.SLIP, ST.RAW, ST.IMPORTS].forEach(stClear_);
+    stClearImports_();
     return archived;
   });
 }
@@ -247,13 +260,15 @@ function clearStocktakeData(kind) {
   return stRemoveImports_(kind, null);
 }
 
-/** パネルを開いたときの現在の状態 */
+/** パネルを開いたときの現在の状態。シートから行が消されたファイルは含めない。done は照合結果があるか */
 function getStocktakeStatus() {
-  const files = stRows_(ST.IMPORTS).map(r => ({ kind: r[1], name: String(r[2]), count: r[3] }));
-  return {
-    csv: files.filter(f => f.kind === 'CSV'),
-    slip: files.filter(f => f.kind === '帳票'),
+  const rows = stRows_(ST.IMPORTS);
+  const files = kind => {
+    const count = stCountByFile_(kind);
+    return rows.filter(r => r[1] === kind && count.has(String(r[2])))
+      .map(r => ({ kind, name: String(r[2]), count: count.get(String(r[2])) }));
   };
+  return { csv: files('CSV'), slip: files('帳票'), done: stRows_(ST.RESULT).length > 0 };
 }
 
 /** このアプリのシートだけを表示する */
@@ -275,13 +290,38 @@ function stRemoveImports_(kind, name) {
     }
     // 消すデータを使った照合結果は現状と合わなくなるので、日時付きのシートに移す
     const archived = stArchiveResult_();
-    ST_KIND_SHEETS[kind].forEach(sheet => {
-      const col = ST_HEAD[sheet].indexOf('ファイル');
-      stRemoveRows_(sheet, r => hit(r[col]));
-    });
-    stRemoveRows_(ST.IMPORTS, r => r[1] === kind && hit(r[2]));
+    stRemoveFileRows_(kind, hit);
     return { archived, status: getStocktakeStatus() };
   });
+}
+
+/** ファイル名が hit に合う取込みデータと取込履歴を消す */
+function stRemoveFileRows_(kind, hit) {
+  ST_KIND_SHEETS[kind].forEach(sheet => {
+    const col = ST_HEAD[sheet].indexOf('ファイル');
+    stRemoveRows_(sheet, r => hit(r[col]));
+  });
+  stRemoveRows_(ST.IMPORTS, r => r[1] === kind && hit(r[2]));
+}
+
+/** 照合の失敗を取り消し、どうなったかの説明を返す。before は照合前の「照合結果」 */
+function stRollback_(before, writing) {
+  if (before.length) {
+    if (writing) stWriteResult_(before);
+    return '前の照合結果と取り込んだデータは、そのまま残しています';
+  }
+  const had = [ST.COUNT, ST.SLIP].some(name => stRows_(name).length);
+  stClear_(ST.RESULT);
+  stClearImports_();
+  SpreadsheetApp.flush();
+  return had
+    ? '照合結果がないため、取り込んだデータをすべて消して最初の状態に戻しました。CSVと帳票を選び直してください'
+    : 'CSVと帳票を選んでください';
+}
+
+/** ハンディと帳票の取込みデータを、取込履歴ごとすべて消す */
+function stClearImports_() {
+  [ST.COUNT, ST.SLIP, ST.RAW, ST.IMPORTS].forEach(stClear_);
 }
 
 /** 照合結果を日時付きのシートに移して空にする。移したシートの名前を返す（結果がなければ空文字） */
@@ -652,6 +692,14 @@ function stAppend_(name, rows) {
   s.getRange(start, 1, rows.length, rows[0].length).setValues(rows.map(r => r.map(stSafe_)));
 }
 
+/** 「照合結果」を書き直し、判定ごとに色を付ける */
+function stWriteResult_(rows) {
+  stClear_(ST.RESULT);
+  stAppend_(ST.RESULT, rows);
+  stSheet_(ST.RESULT).getRange(2, 1, rows.length, 7)
+    .setBackgrounds(rows.map(r => Array(7).fill(ST_COLORS[r[5]] || null)));
+}
+
 /** 文字列の列の書式を「書式なしテキスト」にする */
 function stFormatRows_(sheet, name, start, count) {
   if (count < 1) return;
@@ -691,15 +739,35 @@ function stSafe_(v) {
   return typeof v === 'string' && /^[=+\-@'＝＋－＠\s]/.test(v) ? "'" + v : v;
 }
 
-/** 同じ中身のファイルを二重に数えない（SHA-256で比較） */
-function stGuardDuplicate_(bytes) {
+/** ファイルの中身のハッシュ（SHA-256） */
+function stHash_(bytes) {
   const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, bytes);
   let hex = '';
   for (let i = 0; i < digest.length; i++) hex += ((digest[i] & 0xff) + 0x100).toString(16).slice(1);
-  const hash = 'sha256:' + hex;
-  const dup = stRows_(ST.IMPORTS).find(r => r[4] === hash);
-  if (dup) throw new Error(`取込み済みのファイル（${dup[2]}）と中身が同じため、取り込みませんでした`);
-  return hash;
+  return 'sha256:' + hex;
+}
+
+/** シートに残っている行数をファイルごとに数える */
+function stCountByFile_(kind) {
+  const sheet = ST_KIND_SHEETS[kind][0];
+  const col = ST_HEAD[sheet].indexOf('ファイル');
+  const count = new Map();
+  stRows_(sheet).forEach(r => count.set(String(r[col]), (count.get(String(r[col])) || 0) + 1));
+  return count;
+}
+
+/**
+ * 同じ中身のファイルが取込み済みなら、二重に数えず、そのデータをそのまま使う。
+ * シートの行が手で消されているときは、残った履歴とOCR原文を消し、取り込み直せるようにする（null を返す）
+ */
+function stReuse_(kind, hash) {
+  const hit = stRows_(ST.IMPORTS).find(r => r[1] === kind && r[4] === hash);
+  if (!hit) return null;
+  const name = String(hit[2]);
+  const count = stCountByFile_(kind).get(name);
+  if (count) return { name, count, warn: false, reused: true, note: '取込み済みなので、そのまま使います' };
+  stRemoveFileRows_(kind, v => String(v) === name);
+  return null;
 }
 
 /** 同じ名前のファイルには (2) などを付け、ファイルごとに消せるようにする */

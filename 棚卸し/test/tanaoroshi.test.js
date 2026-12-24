@@ -549,10 +549,20 @@ test('ファイル名: 制御文字と、表示を偽装できる方向制御文
   assert.equal(t.ss.sheet('取込履歴').data()[0][2], '請求fdp.csv');
 });
 
-test('二重取込み: 名前が違っても中身が同じファイルは取り込まない（SHA-256）', () => {
+test('二重取込み: 名前が違っても中身が同じなら二重に数えず、エラーにせずそのまま使う（SHA-256）', () => {
   const t = setup();
   t.csv(SAMPLE_CSV);
-  assert.throws(() => t.ctx.importHandyCsv(t.send('別名.csv', file(SAMPLE_CSV))), /取込み済みのファイル（sample_ハンディ.csv）と中身が同じ/);
+  t.slip(SAMPLE_PDF);
+  t.ss.sheet('ハンディ').getRange(2, 2).setValues([[71]]); // 手で直した値も残る
+  const r = plain(t.ctx.importHandyCsv(t.send('別名.csv', file(SAMPLE_CSV))));
+  assert.deepEqual(r, { name: 'sample_ハンディ.csv', count: 9, warn: false, reused: true, note: '取込み済みなので、そのまま使います' });
+  assert.equal(t.ss.sheet('ハンディ').data()[0][1], 71);
+  assert.equal(t.slip(SAMPLE_PDF).reused, true);
+  assert.equal(t.env.created.length, 1); // OCRもやり直さない
+  t.ctx.runReconcile();
+  const before = t.result();
+  assert.equal(t.csv(SAMPLE_CSV).reused, true); // 照合済みでも同じ。結果はそのまま
+  assert.deepEqual(t.result(), before);
   assert.match(t.ss.sheet('取込履歴').data()[0][4], /^sha256:[0-9a-f]{64}$/);
   assert.equal(t.ss.sheet('ハンディ').data().length, 9);
 });
@@ -605,10 +615,100 @@ test('シート表示: このアプリのシート以外は開けない', () => 
 
 test('ロック: エラーでも解放し、操作中なら分かるメッセージを出す', () => {
   const t = setup();
-  assert.throws(() => t.ctx.runReconcile(), /まだ取り込まれていません/);
+  assert.throws(() => t.ctx.runReconcile(), /まだ取り込まれていません。CSVと帳票を選んでください$/);
   assert.equal(t.env.lockHeld, false);
+  t.csv(SAMPLE_CSV);
   t.env.lockHeld = true;
   assert.throws(() => t.ctx.runReconcile(), /ほかの人が操作中です/);
+  assert.equal(t.ss.sheet('ハンディ').data().length, 9); // 操作中で断られただけなら、何も消さない
+});
+
+// ───────────── 照合のトランザクション ─────────────
+
+const IMPORTED = ['ハンディ', '帳票', 'OCR原文', '取込履歴'];
+const snapshot = (t, names) => names.map(n => t.ss.sheet(n).rows.map(row => row && row.map(c => c && { ...c })));
+
+/** 「照合結果」への書き込みを1回だけ失敗させる。clear で消したあとに止まる、いちばん悪い場合 */
+function failWriteOnce(t) {
+  const s = t.ss.sheet('照合結果');
+  const original = s.getRange;
+  s.getRange = function (row, col, nr, nc) {
+    const range = original.call(this, row, col, nr, nc);
+    range.setValues = () => { delete s.getRange; throw new Error('Service Spreadsheets failed'); };
+    return range;
+  };
+}
+
+test('トランザクション: 照合に成功したら結果を確定し、取込みデータも残す', () => {
+  const t = setup();
+  t.csv(SAMPLE_CSV);
+  t.slip(SAMPLE_PDF);
+  assert.equal(t.ctx.getStocktakeStatus().done, false);
+  const before = snapshot(t, IMPORTED);
+  t.ctx.runReconcile();
+  assert.deepEqual(snapshot(t, IMPORTED), before);
+  assert.equal(t.ctx.getStocktakeStatus().done, true);
+  t.ctx.runReconcile(); // 取込み済みのデータで、何度でも照合できる
+  assert.deepEqual(t.byVerdict(), EXPECTED_ALL);
+});
+
+test('トランザクション: 照合結果がないまま失敗したら、ハンディと帳票のデータを両方消す', () => {
+  const cases = {
+    '帳票がない': t => { t.ctx.clearStocktakeData('帳票'); },
+    'ハンディがない': t => { t.ctx.clearStocktakeData('CSV'); },
+    '設定の誤り': t => { t.setConfig('CSVのID列', 'x'); },
+    '結果の書き込みに失敗': failWriteOnce,
+  };
+  for (const [label, breakIt] of Object.entries(cases)) {
+    const t = setup();
+    t.csv(SAMPLE_CSV);
+    t.slip(SAMPLE_PDF);
+    breakIt(t);
+    assert.throws(() => t.ctx.runReconcile(), /取り込んだデータをすべて消して最初の状態に戻しました/, label);
+    for (const name of [...IMPORTED, '照合結果']) assert.deepEqual(t.ss.sheet(name).data(), [], `${label}: ${name}`);
+    assert.equal(t.env.lockHeld, false);
+
+    t.setConfig('CSVのID列', 1);
+    assert.equal(t.csv(SAMPLE_CSV).count, 9, label); // 同じファイルで、最初からやり直せる
+    assert.equal(t.slip(SAMPLE_PDF).count, 8, label);
+    t.ctx.runReconcile();
+    assert.deepEqual(t.byVerdict(), EXPECTED_ALL, label);
+  }
+});
+
+test('トランザクション: 照合結果があれば、失敗しても結果と取込みデータをそのまま残す', () => {
+  for (const [label, breakIt] of Object.entries({
+    '設定の誤り': t => t.setConfig('CSVのID列', 'x'),
+    '結果の書き込みに失敗': failWriteOnce,
+  })) {
+    const t = setup();
+    t.csv(SAMPLE_CSV);
+    t.slip(SAMPLE_PDF);
+    t.ctx.runReconcile();
+    const before = snapshot(t, IMPORTED);
+    const result = t.result();
+    const colors = t.ss.sheet('照合結果').rows.map(row => row.map(c => c.background));
+    breakIt(t);
+    assert.throws(() => t.ctx.runReconcile(), /前の照合結果と取り込んだデータは、そのまま残しています/, label);
+    assert.deepEqual(t.result(), result, label);
+    assert.deepEqual(t.ss.sheet('照合結果').rows.map(row => row.map(c => c.background)), colors, label);
+    assert.deepEqual(snapshot(t, IMPORTED), before, label);
+  }
+});
+
+test('取り込み直し: シートの行を手で消したファイルは、履歴が残っていても取り込める', () => {
+  const t = setup();
+  t.csv(SAMPLE_CSV);
+  t.slip(SAMPLE_PDF);
+  const raw = t.ss.sheet('OCR原文').data().length;
+  for (const name of ['ハンディ', '帳票']) t.ss.sheet(name).rows.splice(2);
+  assert.deepEqual(plain(t.ctx.getStocktakeStatus()), { csv: [], slip: [], done: false });
+  assert.equal(t.csv(SAMPLE_CSV).name, 'sample_ハンディ.csv');
+  assert.equal(t.slip(SAMPLE_PDF).reused, undefined);
+  assert.equal(t.ss.sheet('取込履歴').data().length, 2);
+  assert.equal(t.ss.sheet('OCR原文').data().length, raw);
+  t.ctx.runReconcile();
+  assert.deepEqual(t.byVerdict(), EXPECTED_ALL);
 });
 
 test('大量データ: 1000行を超えても止まらず、先頭の0も消えない', () => {
@@ -639,7 +739,7 @@ test('新しい棚卸: 結果を残して取込みデータを消す。同じ秒
   t.slip(SAMPLE_PDF);
   t.ctx.runReconcile();
   assert.equal(t.ctx.startNewStocktake(), '結果_20261222_120000_2');
-  assert.deepEqual(plain(t.ctx.getStocktakeStatus()), { csv: [], slip: [] });
+  assert.deepEqual(plain(t.ctx.getStocktakeStatus()), { csv: [], slip: [], done: false });
 });
 
 test('消去: ファイル1つだけを消し、ほかのデータは残す。結果は日時付きのシートに移す', () => {
@@ -670,7 +770,7 @@ test('消去: ハンディだけ、または帳票だけをすべて消す', () 
   t.slip(SAMPLE_PDF);
   assert.deepEqual(plain(t.ctx.clearStocktakeData('CSV')), {
     archived: '', // まだ照合していないので、残す結果はない
-    status: { csv: [], slip: [{ kind: '帳票', name: 'sample_帳票.pdf', count: 8 }] },
+    status: { csv: [], slip: [{ kind: '帳票', name: 'sample_帳票.pdf', count: 8 }], done: false },
   });
   assert.deepEqual(t.ss.sheet('ハンディ').data(), []);
   assert.equal(t.ss.sheet('帳票').data().length, 8);
@@ -712,5 +812,6 @@ test('パネルの状態: 取り込んだファイルの一覧を返す', () => 
   assert.deepEqual(plain(t.ctx.getStocktakeStatus()), {
     csv: [{ kind: 'CSV', name: 'sample_ハンディ.csv', count: 9 }],
     slip: [{ kind: '帳票', name: 'sample_帳票.pdf', count: 8 }],
+    done: false,
   });
 });
