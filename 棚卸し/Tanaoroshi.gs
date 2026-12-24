@@ -6,6 +6,7 @@
  *   スキャンPDF → OCR →「帳票」シート ─┘
  *
  * 照合のキーはIDだけ。IDごとに数量を合計し、「実数 − 帳票数」で過不足を出す。
+ * 取り込んだIDはすべて照合する。読み取りがあやしい行も除外せず、備考で知らせる。
  * ハンディCSVのIDと数量以外の列（読取日時など）は照合に使わず、「元の値」に残す。
  *
  * 必要な設定: appsscript.json をこのリポジトリのものに置き換える。
@@ -26,8 +27,8 @@ const ST = {
 };
 
 const ST_HEAD = {
-  [ST.COUNT]: ['ID', '数量', '状態', '元の値', 'ファイル', 'CSV行'],
-  [ST.SLIP]: ['ID', '品名（参考）', '帳票数', '状態', '読取った行', 'ファイル', '備考'],
+  [ST.COUNT]: ['ID', '数量', '元の値', 'ファイル', 'CSV行'],
+  [ST.SLIP]: ['ID', '品名（参考）', '帳票数', '読取った行', 'ファイル', '備考'],
   [ST.RAW]: ['ファイル', '行', '検出ID', '原文'],
   [ST.RESULT]: ['ID', '品名（参考）', '帳票数', '実数', '差異', '判定', '備考'],
   [ST.IMPORTS]: ['日時', '種類', 'ファイル', '件数', 'ハッシュ'],
@@ -35,18 +36,21 @@ const ST_HEAD = {
 
 /** 文字列として書き込む列。数値や日付への自動変換を防ぎ、IDの先頭の0も残す */
 const ST_TEXT_COLS = {
-  [ST.COUNT]: [1, 4, 5],
-  [ST.SLIP]: [1, 2, 5, 6, 7],
+  [ST.COUNT]: [1, 3, 4],
+  [ST.SLIP]: [1, 2, 4, 5, 6],
   [ST.RAW]: [1, 3, 4],
   [ST.RESULT]: [1, 2, 7],
   [ST.IMPORTS]: [2, 3, 5],
 };
 
-/** 状態（OK／要確認）を選ぶ列 */
-const ST_STATUS_COL = { [ST.COUNT]: 3, [ST.SLIP]: 4 };
+/** 取込みの種類ごとの、データが入るシート */
+const ST_KIND_SHEETS = { 'CSV': [ST.COUNT], '帳票': [ST.SLIP, ST.RAW] };
 
-const ST_OK = 'OK';
-const ST_CHECK = '要確認';
+/** 以前の版にあった「状態」列（OK／要確認の選択）の位置。残っていれば取り除く */
+const ST_OLD_STATUS_COL = { [ST.COUNT]: 3, [ST.SLIP]: 4 };
+
+/** 帳票の数量が読めなかった行の備考。数量を手で入れたら、この備考は照合結果に出さない */
+const ST_NOTE_UNREAD = '数量を読み取れません';
 
 /** 1ファイルの上限。パネル側と同じ値にする */
 const ST_MAX_BYTES = 20 * 1024 * 1024;
@@ -77,9 +81,10 @@ function openStocktakePanel() {
   );
 }
 
-/** 足りないシートだけを作る。何度実行してもデータは消えない */
+/** 足りないシートだけを作る。何度実行しても取り込んだデータは消えない */
 function initStocktake() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (stOldStatusSheets_().length) stLocked_(() => {}); // 古い「状態」列は stLocked_ が取り除く
 
   if (!ss.getSheetByName(ST.CONFIG)) {
     const s = ss.insertSheet(ST.CONFIG);
@@ -134,8 +139,9 @@ function stConfig_() {
 /** @param {{name:string, base64:string}} file */
 function importHandyCsv(file) {
   return stLocked_(() => {
-    const { name, bytes } = stFile_(file);
+    const { name: original, bytes } = stFile_(file);
     const hash = stGuardDuplicate_(bytes);
+    const name = stUniqueName_('CSV', original);
     const cfg = stConfig_();
 
     const blob = Utilities.newBlob(bytes);
@@ -152,13 +158,19 @@ function importHandyCsv(file) {
     const parsed = stParseCount_(table, cfg);
     if (!parsed.rows.length) throw new Error('取り込める行がありません。「照合設定」のCSV列番号を確認してください');
 
-    stAppend_(ST.COUNT, parsed.rows.map(r => [r.id, r.qty, r.status, r.raw, name, r.line]));
+    stAppend_(ST.COUNT, parsed.rows.map(r => [r.id, r.qty, r.raw, name, r.line]));
     stAppend_(ST.IMPORTS, [[new Date(), 'CSV', name, parsed.rows.length, hash]]);
+    const oddId = parsed.rows.filter(r => !r.idOk).length;
+    const noQty = parsed.rows.filter(r => r.qty === '').length;
     return {
       name,
       count: parsed.rows.length,
-      check: parsed.rows.filter(r => r.status === ST_CHECK).length,
-      note: parsed.header ? `1行目「${parsed.header}」は見出しとして除外` : '',
+      warn: oddId + noQty > 0,
+      note: [
+        parsed.header && `1行目「${parsed.header}」は見出しとして除外`,
+        oddId && `IDの形式に合わない行 ${oddId}件（そのまま照合します）`,
+        noQty && `数量を読めない行 ${noQty}件（「${ST.COUNT}」シートの数量に数字を入れてください）`,
+      ].filter(Boolean).join('。'),
     };
   });
 }
@@ -166,10 +178,11 @@ function importHandyCsv(file) {
 /** @param {{name:string, base64:string}} file 種類はファイルの中身で判定する */
 function importSlipScan(file) {
   return stLocked_(() => {
-    const { name, bytes } = stFile_(file);
+    const { name: original, bytes } = stFile_(file);
     const mime = stSniffMime_(bytes);
     if (!mime) throw new Error('PDF・JPEG・PNG・GIF 以外は取り込めません（拡張子ではなく中身で判定しています）');
     const hash = stGuardDuplicate_(bytes);
+    const name = stUniqueName_('帳票', original);
     const cfg = stConfig_();
 
     const lines = stOcrLines_(Utilities.newBlob(bytes, mime, name));
@@ -177,17 +190,18 @@ function importSlipScan(file) {
 
     const parsed = stParseSlip_(lines, cfg);
     stAppend_(ST.RAW, lines.map((t, i) => [name, i + 1, parsed.lineIds[i].join(' / '), t]));
-    stAppend_(ST.SLIP, parsed.rows.map(r => [r.id, r.name, r.qty, r.status, r.source, name, r.note]));
+    stAppend_(ST.SLIP, parsed.rows.map(r => [r.id, r.name, r.qty, r.source, name, r.note]));
     if (parsed.rows.length) {
       stAppend_(ST.IMPORTS, [[new Date(), '帳票', name, parsed.rows.length, hash]]);
     }
+    const doubtful = parsed.rows.filter(r => r.note).length;
     return {
       name,
       count: parsed.rows.length,
-      check: parsed.rows.filter(r => r.status === ST_CHECK).length,
-      note: parsed.rows.length
-        ? ''
-        : 'IDが見つかりません。「OCR原文」を見て「照合設定」のIDの形式を直し、もう一度取り込んでください',
+      warn: !parsed.rows.length || doubtful > 0,
+      note: !parsed.rows.length
+        ? 'IDが見つかりません。「OCR原文」を見て「照合設定」のIDの形式を直し、もう一度取り込んでください'
+        : doubtful ? `読み取りがあやしい行 ${doubtful}件（「${ST.SLIP}」シートの備考を見てください）` : '',
     };
   });
 }
@@ -196,12 +210,12 @@ function importSlipScan(file) {
 function runReconcile() {
   return stLocked_(() => {
     const cfg = stConfig_();
-    const counts = stRows_(ST.COUNT).map(r => ({ id: r[0], qty: r[1], status: r[2] }));
-    const slips = stRows_(ST.SLIP).map(r => ({ id: r[0], name: r[1], qty: r[2], status: r[3] }));
+    const counts = stRows_(ST.COUNT).map(r => ({ id: r[0], qty: r[1] }));
+    const slips = stRows_(ST.SLIP).map(r => ({ id: r[0], name: r[1], qty: r[2], note: r[5] }));
     if (!counts.length) throw new Error('ハンディのCSVがまだ取り込まれていません');
     if (!slips.length) throw new Error('帳票がまだ取り込まれていません');
 
-    const rows = stReconcile_(slips, counts, cfg.targets);
+    const rows = stReconcile_(slips, counts, cfg);
     stClear_(ST.RESULT);
     stAppend_(ST.RESULT, rows.map(r => [r.id, r.name, r.book, r.actual, r.diff, r.verdict, r.note]));
     const sheet = stSheet_(ST.RESULT);
@@ -213,20 +227,24 @@ function runReconcile() {
   });
 }
 
-/** 新しい棚卸を開始。前回の結果は日時付きのシートに残す */
+/** 新しい棚卸を開始。取込みデータをすべて消し、前回の結果は日時付きのシートに残す */
 function startNewStocktake() {
   return stLocked_(() => {
-    let archived = '';
-    if (stRows_(ST.RESULT).length) {
-      const ss = SpreadsheetApp.getActiveSpreadsheet();
-      const base = '結果_' + Utilities.formatDate(new Date(), ss.getSpreadsheetTimeZone(), 'yyyyMMdd_HHmmss');
-      archived = base;
-      for (let n = 2; ss.getSheetByName(archived); n++) archived = `${base}_${n}`;
-      stSheet_(ST.RESULT).copyTo(ss).setName(archived);
-    }
-    [ST.COUNT, ST.SLIP, ST.RAW, ST.RESULT, ST.IMPORTS].forEach(stClear_);
+    const archived = stArchiveResult_();
+    [ST.COUNT, ST.SLIP, ST.RAW, ST.IMPORTS].forEach(stClear_);
     return archived;
   });
+}
+
+/** 取り込んだファイル1つぶんのデータを消す。kind は 'CSV' か '帳票' */
+function removeStocktakeFile(kind, name) {
+  if (typeof name !== 'string' || !name) throw new Error('消すファイルが指定されていません');
+  return stRemoveImports_(kind, name);
+}
+
+/** 取り込んだデータを種類ごとにすべて消す。kind は 'CSV'（ハンディ）か '帳票' */
+function clearStocktakeData(kind) {
+  return stRemoveImports_(kind, null);
 }
 
 /** パネルを開いたときの現在の状態 */
@@ -242,6 +260,40 @@ function getStocktakeStatus() {
 function showStocktakeSheet(name) {
   if (!Object.values(ST).includes(name)) throw new Error('このアプリのシートではありません');
   stSheet_(name).activate();
+}
+
+// ───────────────────────── 取り込んだデータの消去 ─────────────────────────
+
+/** 取込みデータと取込履歴を消す。name が null ならその種類のすべて。消したファイルはもう一度取り込める */
+function stRemoveImports_(kind, name) {
+  if (!Object.keys(ST_KIND_SHEETS).includes(kind)) throw new Error('消すデータの種類が正しくありません');
+  return stLocked_(() => {
+    const hit = v => name === null || String(v) === name;
+    // ほかの人が先に消していたら、何もせずに今の一覧を返す
+    if (name !== null && !stRows_(ST.IMPORTS).some(r => r[1] === kind && hit(r[2]))) {
+      return { archived: '', status: getStocktakeStatus() };
+    }
+    // 消すデータを使った照合結果は現状と合わなくなるので、日時付きのシートに移す
+    const archived = stArchiveResult_();
+    ST_KIND_SHEETS[kind].forEach(sheet => {
+      const col = ST_HEAD[sheet].indexOf('ファイル');
+      stRemoveRows_(sheet, r => hit(r[col]));
+    });
+    stRemoveRows_(ST.IMPORTS, r => r[1] === kind && hit(r[2]));
+    return { archived, status: getStocktakeStatus() };
+  });
+}
+
+/** 照合結果を日時付きのシートに移して空にする。移したシートの名前を返す（結果がなければ空文字） */
+function stArchiveResult_() {
+  if (!stRows_(ST.RESULT).length) return '';
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const base = '結果_' + Utilities.formatDate(new Date(), ss.getSpreadsheetTimeZone(), 'yyyyMMdd_HHmmss');
+  let archived = base;
+  for (let n = 2; ss.getSheetByName(archived); n++) archived = `${base}_${n}`;
+  stSheet_(ST.RESULT).copyTo(ss).setName(archived);
+  stClear_(ST.RESULT);
+  return archived;
 }
 
 // ───────────────────────── 受け取ったファイルの確認 ─────────────────────────
@@ -379,7 +431,7 @@ function stDelimiter_(text) {
   return first.indexOf('\t') >= 0 ? '\t' : first.indexOf(',') < 0 && first.indexOf(';') >= 0 ? ';' : ',';
 }
 
-/** CSVからIDと数量だけを取り出す。ほかの列は照合に使わない */
+/** CSVからIDと数量だけを取り出す。IDの形式に合わない行も残す。ほかの列は照合に使わない */
 function stParseCount_(table, cfg) {
   const full = new RegExp(`^(?:${cfg.pattern})$`);
   const rows = [];
@@ -397,7 +449,7 @@ function stParseCount_(table, cfg) {
     rows.push({
       id,
       qty: qty === null ? '' : qty,
-      status: idOk && qty !== null ? ST_OK : ST_CHECK,
+      idOk,
       raw: cols.join(','),
       line: i + 1,
     });
@@ -414,7 +466,7 @@ function stNumbers_(segment) {
 
 /**
  * OCRの行からIDと数量を取り出す。
- * 同じ行で数量まで読めたものだけをOKとし、推測が入るものはすべて「要確認」にする。
+ * どの行も照合に使う。推測が入る行には、その理由を備考（note）に書く。
  */
 function stParseSlip_(lines, cfg) {
   const re = new RegExp(`(?<![A-Z0-9])(?:${cfg.pattern})(?![A-Z0-9])`, 'g');
@@ -428,24 +480,21 @@ function stParseSlip_(lines, cfg) {
       const seg = line.slice(m.index + m[0].length, next ? next.index : undefined);
       const nums = stNumbers_(seg);
       const pick = nums[nums.length - cfg.slipQty];
-      const row = { id: m[0], name: '', qty: '', status: ST_CHECK, source: lines[i], note: '' };
+      const row = { id: m[0], name: '', qty: '', source: lines[i], note: '' };
 
       if (pick && pick.value !== null) {
         row.qty = pick.value;
-        row.status = ST_OK;
         row.name = seg.slice(0, pick.index).trim();
         if (hits[i].length > 1) {
-          row.status = ST_CHECK;
           row.note = '1行に複数のIDがあります';
         } else if (/[^\s\d¥\\:|]$/.test(seg.slice(0, pick.index))) {
           // 「長形3号」のように文字に続く数字は、品名の一部かもしれない
-          row.status = ST_CHECK;
           row.note = '品名の中の数字かもしれません';
         }
         row.unit = /^\S/.test(seg.slice(pick.index + pick.text.length));
       } else {
         row.name = seg.trim();
-        row.note = '数量を読み取れません';
+        row.note = ST_NOTE_UNREAD;
         // セルが別々の行に分かれた場合：次のIDまで（最大5行）から候補を探す
         if (!next) {
           const tail = [];
@@ -464,22 +513,19 @@ function stParseSlip_(lines, cfg) {
     });
   });
 
-  // 数量欄が欠けて「用紙 500枚」の500を拾った行を見つける：単位の有無が多数派と違えば要確認
-  const ok = rows.filter(r => r.status === ST_OK);
+  // 数量欄が欠けて「用紙 500枚」の500を拾った行を見つける：単位の有無が多数派と違えば備考に書く
+  const ok = rows.filter(r => !r.note);
   const withUnit = ok.filter(r => r.unit).length;
   if (withUnit * 2 !== ok.length) {
     const major = withUnit * 2 > ok.length;
-    ok.filter(r => r.unit !== major).forEach(r => {
-      r.status = ST_CHECK;
-      r.note = '単位の付き方が他の行と違います';
-    });
+    ok.filter(r => r.unit !== major).forEach(r => { r.note = '単位の付き方が他の行と違います'; });
   }
   return { rows, lineIds: hits.map(h => h.map(m => m[0])) };
 }
 
-const ST_VERDICTS = [ST_CHECK, '不足', '過剰', '未カウント', '帳票になし', '一致'];
+const ST_VERDICTS = ['照合不可', '不足', '過剰', '未カウント', '帳票になし', '一致'];
 const ST_COLORS = {
-  [ST_CHECK]: '#fff2cc',
+  '照合不可': '#fff2cc',
   '不足': '#f4cccc',
   '過剰': '#cfe2f3',
   '未カウント': '#fce5cd',
@@ -492,22 +538,26 @@ function stLookalike_(id) {
     .replace(/Z/g, '2').replace(/S/g, '5').replace(/B/g, '8').replace(/G/g, '6');
 }
 
-/** IDをキーに集計する。差異 = 実数 − 帳票数（マイナスが不足） */
-function stReconcile_(slips, counts, targets) {
+/**
+ * IDをキーに集計し、すべてのIDに判定を付ける。差異 = 実数 − 帳票数（マイナスが不足）
+ * 「照合不可」は、両方にあるのに数量が数字でないなど、比べようがないときだけ
+ */
+function stReconcile_(slips, counts, cfg) {
+  const { targets } = cfg;
+  const full = new RegExp(`^(?:${cfg.pattern})$`);
+  const empty = id => ({ id, name: '', book: 0, actual: 0, slipRows: 0, countRows: 0, slipNotes: [] });
   const map = new Map();
   const add = (side, rec) => {
     const id = stNormId_(rec.id);
     const qty = stQty_(rec.qty);
     if (!id && qty === null) return;
-    if (!map.has(id)) map.set(id, { id, name: '', book: 0, actual: 0, slipRows: 0, countRows: 0, check: [] });
+    if (!map.has(id)) map.set(id, empty(id));
     const e = map.get(id);
     if (side === 'book') e.slipRows++; else e.countRows++;
     if (qty !== null) e[side] += qty; else e[side + 'Unread'] = true;
     if (rec.name && !e.name) e.name = String(rec.name);
-    if (qty === null || rec.status !== ST_OK || !id) {
-      const where = side === 'book' ? ST.SLIP : ST.COUNT;
-      if (!e.check.includes(where)) e.check.push(where);
-    }
+    const note = String(rec.note || '').trim();
+    if (note && note !== ST_NOTE_UNREAD && !e.slipNotes.includes(note)) e.slipNotes.push(note);
   };
   slips.forEach(r => add('book', r));
   counts.forEach(r => add('actual', r));
@@ -518,35 +568,44 @@ function stReconcile_(slips, counts, targets) {
 
   if (targets.length) {
     list = list.filter(e => targets.includes(e.id));
-    targets.filter((t, i) => !found.has(t) && targets.indexOf(t) === i).forEach(id =>
-      list.push({ id, name: '', book: 0, actual: 0, slipRows: 0, countRows: 0, check: [], absent: true }));
+    targets.filter((t, i) => !found.has(t) && targets.indexOf(t) === i)
+      .forEach(id => list.push(Object.assign(empty(id), { absent: true })));
   }
 
   const rows = list.map(e => {
     const notes = [];
+    const unread = [
+      e.bookUnread && `「${ST.SLIP}」シートの帳票数`,
+      e.actualUnread && `「${ST.COUNT}」シートの数量`,
+    ].filter(Boolean);
     let verdict;
-    let diff = e.actual - e.book;
+    let diff = unread.length ? '' : e.actual - e.book;
     if (e.absent) {
-      verdict = ST_CHECK;
+      verdict = '照合不可';
       diff = '';
       notes.push('指定したIDがどちらのデータにもありません');
-    } else if (e.check.length) {
-      verdict = ST_CHECK;
+    } else if (!e.id) {
+      verdict = '照合不可';
       diff = '';
-      notes.push(`「${e.check.join('」「')}」シートの要確認行を直してください`);
+      notes.push('IDが空欄の行です。IDを入れて、もう一度照合してください');
     } else if (!e.countRows) {
       verdict = '未カウント';
     } else if (!e.slipRows) {
       verdict = '帳票になし';
+      if (!full.test(e.id)) notes.push(`「${ST.CONFIG}」のIDの形式に合わないため、帳票から読み取れません`);
+    } else if (unread.length) {
+      verdict = '照合不可';
     } else {
       verdict = diff === 0 ? '一致' : diff < 0 ? '不足' : '過剰';
     }
+    if (unread.length) notes.push(`${unread.join('と')}を数字に直して、もう一度照合してください`);
     if (!e.absent && (!e.slipRows || !e.countRows)) {
       const like = oneSided
         .filter(o => o !== e && !!o.slipRows !== !!e.slipRows && stLookalike_(o.id) === stLookalike_(e.id))
         .map(o => o.id);
       if (like.length) notes.push(`似たID: ${like.join(', ')}（OCRの読み違いかもしれません）`);
     }
+    if (e.slipNotes.length) notes.push(`帳票の備考: ${e.slipNotes.join('、')}`);
     if (e.slipRows > 1) notes.push(`帳票${e.slipRows}行の合計`);
     return {
       id: e.id, name: e.name, verdict, diff, note: notes.join(' / '),
@@ -593,14 +652,29 @@ function stAppend_(name, rows) {
   s.getRange(start, 1, rows.length, rows[0].length).setValues(rows.map(r => r.map(stSafe_)));
 }
 
-/** 文字列の列は書式を「書式なしテキスト」に、状態の列は OK／要確認 の選択式にする */
+/** 文字列の列の書式を「書式なしテキスト」にする */
 function stFormatRows_(sheet, name, start, count) {
   if (count < 1) return;
   (ST_TEXT_COLS[name] || []).forEach(col => sheet.getRange(start, col, count, 1).setNumberFormat('@'));
-  if (ST_STATUS_COL[name]) {
-    const rule = SpreadsheetApp.newDataValidation().requireValueInList([ST_OK, ST_CHECK], true).build();
-    sheet.getRange(start, ST_STATUS_COL[name], count, 1).setDataValidation(rule);
-  }
+}
+
+/** 条件に合う行だけを消し、残りを上に詰める */
+function stRemoveRows_(name, drop) {
+  const rows = stRows_(name);
+  const keep = rows.filter(r => !drop(r));
+  if (keep.length === rows.length) return;
+  stClear_(name);
+  stAppend_(name, keep);
+}
+
+/** 以前の版の「状態」列が残っているシート */
+function stOldStatusSheets_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  return Object.keys(ST_OLD_STATUS_COL).filter(name => {
+    const s = ss.getSheetByName(name);
+    const col = ST_OLD_STATUS_COL[name];
+    return s && s.getMaxColumns() >= col && s.getRange(1, col).getValue() === '状態';
+  });
 }
 
 function stClear_(name) {
@@ -628,10 +702,20 @@ function stGuardDuplicate_(bytes) {
   return hash;
 }
 
+/** 同じ名前のファイルには (2) などを付け、ファイルごとに消せるようにする */
+function stUniqueName_(kind, name) {
+  const used = new Set(stRows_(ST.IMPORTS).filter(r => r[1] === kind).map(r => String(r[2])));
+  let unique = name;
+  for (let n = 2; used.has(unique); n++) unique = `${name} (${n})`;
+  return unique;
+}
+
 function stLocked_(fn) {
   const lock = LockService.getDocumentLock();
   if (!lock.tryLock(30000)) throw new Error('ほかの人が操作中です。しばらくしてから、もう一度お試しください');
   try {
+    // 列の位置がずれたまま読み書きしないよう、どの操作でも先に取り除く
+    stOldStatusSheets_().forEach(name => stSheet_(name).deleteColumn(ST_OLD_STATUS_COL[name]));
     const result = fn();
     SpreadsheetApp.flush();
     return result;

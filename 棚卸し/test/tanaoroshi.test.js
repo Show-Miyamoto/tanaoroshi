@@ -69,9 +69,9 @@ class MockRange {
     }
     return out;
   }
+  getValue() { return this.getValues()[0][0]; }
   setNumberFormat(f) { return this.each(c => { c.format = f; }); }
   setFontWeight() { return this; }
-  setDataValidation(rule) { return this.each(c => { c.validation = rule; }); }
   setBackgrounds(values) { this.checkShape(values); return this.each((c, i, j) => { c.background = values[i][j]; }); }
   setBackground(bg) { return this.each(c => { c.background = bg; }); }
   clearContent() { return this.each(c => { c.value = ''; c.formula = null; }); }
@@ -83,7 +83,7 @@ class MockSheet {
   }
   cell(r, c) {
     this.rows[r] = this.rows[r] || [];
-    return (this.rows[r][c] = this.rows[r][c] || { value: '', formula: null, format: '', background: null, validation: null });
+    return (this.rows[r][c] = this.rows[r][c] || { value: '', formula: null, format: '', background: null });
   }
   peek(r, c) { return this.rows[r] && this.rows[r][c]; }
   getRange(a, b, nr = 1, nc = 1) {
@@ -94,6 +94,11 @@ class MockSheet {
     return new MockRange(this, a, b, nr, nc);
   }
   getMaxRows() { return this.maxRows; }
+  getMaxColumns() { return this.maxCols; }
+  deleteColumn(col) {
+    this.rows.forEach(row => row && row.splice(col, 1));
+    this.maxCols--;
+  }
   filled(c) { return c && (c.value !== '' || c.formula); }
   getLastRow() {
     let last = 0;
@@ -225,8 +230,7 @@ function setup({ ocr = SAMPLE_AS_TABLE, advanced = true } = {}) {
     SpreadsheetApp: {
       getActiveSpreadsheet: () => ss,
       flush: () => {},
-      getUi: () => ui,
-      newDataValidation: () => ({ requireValueInList: list => ({ build: () => ({ list }) }) }),
+      getUi: () => ui, // newDataValidation は用意しない（プルダウンを作ろうとするとエラーになる）
     },
     HtmlService: { createHtmlOutputFromFile: () => ({ setTitle() { return this; } }) },
     LockService: {
@@ -346,13 +350,13 @@ test('1つのIDで確認: A001 を100個数えたCSVなら「不足 −20」', (
   assert.deepEqual(t.result(), [{ id: 'A001', book: 120, actual: 100, diff: -20, verdict: '不足', note: '' }]);
 });
 
-test('1つのIDで確認: どちらにもないIDを指定したら「要確認」', () => {
+test('1つのIDで確認: どちらにもないIDを指定したら「照合不可」', () => {
   const t = setup();
   t.csv(SAMPLE_CSV);
   t.slip(SAMPLE_PDF);
   t.setConfig('照合対象ID', 'Z999');
   t.ctx.runReconcile();
-  assert.deepEqual(t.result().map(r => [r.id, r.verdict]), [['Z999', '要確認']]);
+  assert.deepEqual(t.result().map(r => [r.id, r.verdict]), [['Z999', '照合不可']]);
 });
 
 test('全件: OCRが表として読めた場合、READMEの表どおりになる', () => {
@@ -376,6 +380,90 @@ test('全件: OCRが1行ずつの文章として読めた場合も同じ結果�
   assert.deepEqual(t.byVerdict(), EXPECTED_ALL);
 });
 
+test('すべてのIDを照合: 「状態」列も「要確認」もなく、IDの形式に合わないハンディのIDにも判定が付く', () => {
+  for (const [name, text] of [['Tanaoroshi.gs', CODE], ['Panel.html', PANEL]]) {
+    const uses = text.split('\n').filter(l => l.includes('要確認') && !l.includes('以前の版'));
+    assert.deepEqual(uses, [], name);
+  }
+  const t = setup();
+  for (const name of ['ハンディ', '帳票']) assert.ok(!t.ss.sheet(name).getRange(1, 1, 1, 6).getValues()[0].includes('状態'), name);
+  t.csv('a.csv', Buffer.from('ID,数量\nA001,120\n棚-7,3\nX,2\nA001,5\n'));
+  t.slip(SAMPLE_PDF);
+  t.ctx.runReconcile();
+  const r = Object.fromEntries(t.result().map(x => [x.id, x]));
+  assert.deepEqual([r.A001.verdict, r.A001.diff], ['過剰', 5]);
+  for (const [id, diff] of [['棚-7', 3], ['X', 2]]) {
+    assert.deepEqual([r[id].verdict, r[id].diff], ['帳票になし', diff]);
+    assert.match(r[id].note, /IDの形式に合わないため/);
+  }
+  assert.equal(t.result().length, 10); // 帳票の8件と、ハンディにしかない2件
+});
+
+test('すべてのIDを照合: OCRの読み取りがあやしくても差異を出し、理由を備考に書く', () => {
+  const t = setup({ ocr: () => docOf([para('A001 封筒 長形120'), para('A002 用紙 30'), para('A003 針'), para('15'), para('A004 付箋 48')]) });
+  assert.match(t.slip(SAMPLE_PDF).note, /読み取りがあやしい行 2件/);
+  t.csv(SAMPLE_CSV);
+  t.ctx.runReconcile();
+  const r = Object.fromEntries(t.result().map(x => [x.id, x]));
+  assert.deepEqual(r.A001, { id: 'A001', book: 120, actual: 120, diff: 0, verdict: '一致', note: '帳票の備考: 品名の中の数字かもしれません' });
+  assert.deepEqual([r.A003.verdict, r.A003.diff, r.A003.note], ['不足', -3, '帳票の備考: 数量は次の行からの推定です']);
+  assert.equal(r.A002.note, '');
+});
+
+test('照合不可: 数量が読めないときだけ。数字を入れて照合し直すと、注意も消える', () => {
+  const t = setup({ ocr: () => docOf([para('A001 ボールペン'), para('A002 用紙 30'), para('A006 マーカー')]) });
+  t.slip(SAMPLE_PDF);
+  t.csv('a.csv', Buffer.from('ID,数量\nA001,120\nA002,?\n,4\n'));
+  t.ctx.runReconcile();
+  let r = Object.fromEntries(t.result().map(x => [x.id, x]));
+  assert.deepEqual([r.A001.verdict, r.A001.diff, r.A001.book], ['照合不可', '', '']);
+  assert.match(r.A001.note, /「帳票」シートの帳票数を数字に直して/);
+  assert.match(r.A002.note, /「ハンディ」シートの数量を数字に直して/);
+  assert.match(r[''].note, /IDが空欄/);
+  assert.deepEqual([r.A006.verdict, r.A006.diff], ['未カウント', '']); // 数量が読めなくても、数えていないことは分かる
+
+  t.ss.sheet('帳票').getRange(2, 3).setValues([[120]]);
+  t.ss.sheet('ハンディ').getRange(3, 2).setValues([[30]]);
+  t.ctx.runReconcile();
+  r = Object.fromEntries(t.result().map(x => [x.id, x]));
+  for (const id of ['A001', 'A002']) assert.deepEqual([r[id].verdict, r[id].note], ['一致', ''], id);
+});
+
+test('以前の版のシート: 「状態」列だけを取り除き、取り込んだデータはそのまま照合できる', () => {
+  // 以前の版の並びに戻す
+  const downgrade = t => {
+    const put = (name, rows) => {
+      const s = t.ss.sheet(name);
+      s.rows = [];
+      s.getRange(1, 1, rows.length, rows[0].length).setValues(rows);
+    };
+    put('ハンディ', [
+      ['ID', '数量', '状態', '元の値', 'ファイル', 'CSV行'],
+      ['A001', 120, 'OK', 'A001,120', 'a.csv', 2],
+      ['?', 3, '要確認', '?,3', 'a.csv', 3],
+    ]);
+    put('帳票', [
+      ['ID', '品名（参考）', '帳票数', '状態', '読取った行', 'ファイル', '備考'],
+      ['A001', 'ペン', 100, '要確認', 'A001 ペン 100', 'a.pdf', '品名の中の数字かもしれません'],
+    ]);
+  };
+  const check = t => {
+    assert.deepEqual(t.ss.sheet('ハンディ').data(), [['A001', 120, 'A001,120', 'a.csv', 2], ['?', 3, '?,3', 'a.csv', 3]]);
+    assert.deepEqual(t.ss.sheet('帳票').data(), [['A001', 'ペン', 100, 'A001 ペン 100', 'a.pdf', '品名の中の数字かもしれません']]);
+  };
+  const t = setup();
+  downgrade(t);
+  t.ctx.initStocktake(); // パネルを開いたとき
+  t.ctx.initStocktake(); // 2回目は何も消さない
+  check(t);
+
+  const u = setup();
+  downgrade(u);
+  u.ctx.runReconcile(); // パネルを開いたままコードを差し替えたとき
+  check(u);
+  assert.deepEqual(u.result().map(x => [x.id, x.verdict, x.diff]), [['A001', '過剰', 20], ['?', '帳票になし', 3]]);
+});
+
 test('OCR: 段落内の改行（\\v）と、表の中の表も行に分けて読む', () => {
   const lines = plain(vm.runInContext('stDocLines_', setup().ctx)(docOf([
     { paragraph: { elements: [{ textRun: { content: 'A001 ボールペン 120\u000bA002 用紙 ' } }, { textRun: { content: '30\n' } }] } },
@@ -391,7 +479,8 @@ test('数式の注入: CSVの = + - @ （全角も）で始まる値は、文字
   const t = setup();
   const r = t.csv('test/sample_数式.csv');
   assert.equal(r.count, 6);
-  assert.equal(r.check, 6);
+  assert.equal(r.warn, true);
+  assert.match(r.note, /IDの形式に合わない行 5件（そのまま照合します）。数量を読めない行 1件/);
   assert.deepEqual(t.ss.formulas(), []);
   const ids = t.ss.sheet('ハンディ').data().map(x => x[0]);
   assert.deepEqual(ids, ['=1+1', '+81-90-0000-0000', '-2+3', '@SUM(1)', '=1+1', 'A001']);
@@ -551,6 +640,69 @@ test('新しい棚卸: 結果を残して取込みデータを消す。同じ秒
   t.ctx.runReconcile();
   assert.equal(t.ctx.startNewStocktake(), '結果_20261222_120000_2');
   assert.deepEqual(plain(t.ctx.getStocktakeStatus()), { csv: [], slip: [] });
+});
+
+test('消去: ファイル1つだけを消し、ほかのデータは残す。結果は日時付きのシートに移す', () => {
+  const t = setup();
+  t.csv(SAMPLE_CSV);
+  t.csv('00123', Buffer.from('ID,数量\n=1+1,1\nA002,7\n'));
+  t.slip(SAMPLE_PDF);
+  t.ctx.runReconcile();
+  const before = { slip: t.ss.sheet('帳票').data(), raw: t.ss.sheet('OCR原文').data() };
+
+  const r = plain(t.ctx.removeStocktakeFile('CSV', 'sample_ハンディ.csv'));
+  assert.equal(r.archived, '結果_20261222_120000');
+  assert.deepEqual(r.status.csv, [{ kind: 'CSV', name: '00123', count: 2 }]);
+  assert.equal(r.status.slip.length, 1);
+  assert.deepEqual(t.ss.sheet('ハンディ').data(), [['=1+1', 1, '=1+1,1', '00123', 2], ['A002', 7, 'A002,7', '00123', 3]]);
+  assert.deepEqual(t.ss.formulas(), []);
+  assert.deepEqual({ slip: t.ss.sheet('帳票').data(), raw: t.ss.sheet('OCR原文').data() }, before);
+  assert.deepEqual(t.ss.sheet('照合結果').data(), []);
+  assert.ok(t.ss.sheet('結果_20261222_120000').data().length > 0);
+
+  assert.equal(t.csv(SAMPLE_CSV).count, 9); // 消したファイルは、もう一度取り込める
+});
+
+test('消去: ハンディだけ、または帳票だけをすべて消す', () => {
+  const t = setup();
+  t.csv(SAMPLE_CSV);
+  t.csv('test/sample_1件.csv');
+  t.slip(SAMPLE_PDF);
+  assert.deepEqual(plain(t.ctx.clearStocktakeData('CSV')), {
+    archived: '', // まだ照合していないので、残す結果はない
+    status: { csv: [], slip: [{ kind: '帳票', name: 'sample_帳票.pdf', count: 8 }] },
+  });
+  assert.deepEqual(t.ss.sheet('ハンディ').data(), []);
+  assert.equal(t.ss.sheet('帳票').data().length, 8);
+
+  t.csv(SAMPLE_CSV);
+  t.ctx.clearStocktakeData('帳票');
+  assert.deepEqual(t.ss.sheet('帳票').data(), []);
+  assert.deepEqual(t.ss.sheet('OCR原文').data(), []);
+  assert.equal(t.ss.sheet('ハンディ').data().length, 9);
+});
+
+test('消去: 同じ名前の別ファイルは (2) を付けて区別し、片方だけ消せる', () => {
+  const t = setup();
+  t.csv('data.csv', Buffer.from('ID,数量\nA001,1\n'));
+  assert.equal(t.csv('data.csv', Buffer.from('ID,数量\nA001,2\n')).name, 'data.csv (2)');
+  assert.equal(t.csv('data.csv', Buffer.from('ID,数量\nA001,3\n')).name, 'data.csv (3)');
+  t.ctx.removeStocktakeFile('CSV', 'data.csv');
+  assert.deepEqual(t.ss.sheet('ハンディ').data().map(r => r[1]), [2, 3]);
+});
+
+test('消去: 引数がおかしいときや、すでに消えているファイルでは何も消さない', () => {
+  const t = setup();
+  t.csv(SAMPLE_CSV);
+  t.slip(SAMPLE_PDF);
+  t.ctx.runReconcile();
+  for (const name of [undefined, null, '', 1]) assert.throws(() => t.ctx.removeStocktakeFile('CSV', name), /指定されていません/);
+  for (const kind of [undefined, 'toString', '照合設定']) assert.throws(() => t.ctx.clearStocktakeData(kind), /種類が正しくありません/);
+  assert.equal(t.ctx.removeStocktakeFile('CSV', 'ない.csv').archived, '');
+  assert.equal(t.ctx.removeStocktakeFile('帳票', 'sample_ハンディ.csv').archived, '');
+  assert.equal(t.ss.sheet('ハンディ').data().length, 9);
+  assert.equal(t.result().length, 9);
+  assert.equal(t.env.lockHeld, false);
 });
 
 test('パネルの状態: 取り込んだファイルの一覧を返す', () => {

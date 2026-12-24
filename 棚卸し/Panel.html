@@ -17,15 +17,24 @@
   .main { background:var(--main); border:0; color:#fff; font-weight:700; }
   .link { background:none; border:0; color:var(--main); text-decoration:underline; text-align:left; padding:0; min-height:32px; }
   .danger { color:var(--bad); }
+  .outline { background:none; border:1px solid var(--bad); font-weight:600; }
+  .fill { background:var(--bad); border:0; color:#fff; font-weight:700; }
+  .plain { background:none; border:1px solid var(--line); color:var(--ink); }
   ul { list-style:none; margin:8px 0 0; padding:0; font-size:12px; }
-  li { padding:5px 0; border-top:1px solid #edf1f3; overflow-wrap:anywhere; }
+  li { display:flex; align-items:flex-start; gap:8px; padding:5px 0; border-top:1px solid #edf1f3; }
+  li span { flex:1; min-width:0; overflow-wrap:anywhere; }
+  li button { flex:none; width:auto; min-height:24px; padding:0 8px; font-size:12px; color:var(--bad); background:none; border:1px solid var(--line); }
   .err { color:var(--bad); }
   .warn { color:#805500; }
   table { width:100%; border-collapse:collapse; margin-top:10px; }
   td { padding:5px 2px; border-top:1px solid #edf1f3; }
   td:last-child { text-align:right; font-variant-numeric:tabular-nums; font-weight:700; }
   body.busy button, body.busy .pick { opacity:.5; pointer-events:none; }
-  #confirm { margin-top:6px; }
+  #result { margin-top:8px; }
+  dialog { width:calc(100% - 28px); padding:16px; border:0; border-radius:10px; box-shadow:0 8px 30px rgba(0,0,0,.3); }
+  dialog::backdrop { background:rgba(31,42,48,.45); }
+  dialog p { color:var(--ink); font-size:13px; white-space:pre-line; overflow-wrap:anywhere; }
+  dialog button + button { margin-top:8px; }
   [hidden] { display:none !important; }
 </style>
 </head>
@@ -35,27 +44,34 @@
   <p>複数選べます。同じIDは合計します。</p>
   <label class="pick">CSVを選ぶ<input type="file" id="csv" accept=".csv,.txt,.tsv,text/csv" multiple></label>
   <ul id="csvList" aria-live="polite"></ul>
+  <button class="link danger" id="csvClear" hidden>ハンディのデータをすべて消す</button>
 </section>
 <section>
   <h2>2. スキャンした帳票</h2>
   <p>PDF・JPG・PNG・GIF。1ファイル2MB以下がおすすめです。</p>
   <label class="pick">帳票を選ぶ<input type="file" id="slip" accept=".pdf,.jpg,.jpeg,.png,.gif,application/pdf,image/jpeg,image/png,image/gif" multiple></label>
   <ul id="slipList" aria-live="polite"></ul>
-  <button class="link" data-sheet="帳票">帳票シートで「要確認」を直す</button>
+  <button class="link danger" id="slipClear" hidden>帳票のデータをすべて消す</button>
+  <button class="link" data-sheet="帳票">帳票シートで読み取りを確かめる</button>
 </section>
 <section>
   <h2>3. 照合</h2>
-  <p>直したあとは、もう一度押すと結果が更新されます。</p>
+  <p>取り込んだすべてのIDを照合します。データを直したら、もう一度押してください。</p>
   <button class="main" id="run">照合する</button>
   <div id="result" aria-live="polite"></div>
 </section>
+<section>
+  <h2>4. 次の棚卸へ</h2>
+  <p>ハンディと帳票のデータをすべて消して、最初の状態に戻します。照合結果は残ります。</p>
+  <button class="outline danger" id="reset">新しい棚卸を始める</button>
+</section>
 <button class="link" data-sheet="照合設定">照合設定を開く</button>
-<button class="link danger" id="reset">新しい棚卸を始める</button>
-<div id="confirm" hidden>
-  <p>取り込んだデータを消去します。照合結果は日時付きのシートに残ります。</p>
-  <button class="link danger" id="resetYes">消去して始める</button>
-  <button class="link" id="resetNo">やめる</button>
-</div>
+
+<dialog id="ask" aria-labelledby="askText">
+  <p id="askText"></p>
+  <button class="fill" id="askYes">消す</button>
+  <button class="plain" id="askNo" autofocus>やめる</button>
+</dialog>
 
 <script>
   const $ = id => document.getElementById(id);
@@ -63,12 +79,72 @@
     google.script.run.withSuccessHandler(ok).withFailureHandler(ng)[fn](...args));
   const msg = e => String(e && e.message || e).replace(/^(Exception|Error): /, '');
 
-  function item(list, text, cls) {
+  // 取込みの種類ごとの画面の部品。キーはサーバー側の「種類」と同じ
+  const KINDS = {
+    'CSV': { input: 'csv', list: 'csvList', clear: 'csvClear', label: 'ハンディ', fn: 'importHandyCsv' },
+    '帳票': { input: 'slip', list: 'slipList', clear: 'slipClear', label: '帳票', fn: 'importSlipScan' },
+  };
+
+  function item(kind) {
     const li = document.createElement('li');
-    li.textContent = text;
-    if (cls) li.className = cls;
-    $(list).appendChild(li);
+    $(KINDS[kind].list).appendChild(li);
     return li;
+  }
+
+  /** 一覧の1行を書く。removable（取込み済みのファイル名）があれば「消す」ボタンを付ける */
+  function fill(li, kind, text, cls, removable) {
+    li.textContent = '';
+    li.className = cls || '';
+    const span = document.createElement('span');
+    span.textContent = text;
+    li.appendChild(span);
+    if (removable) {
+      const b = document.createElement('button');
+      b.textContent = '消す';
+      b.setAttribute('aria-label', `${removable}を消す`);
+      b.addEventListener('click', () => remove(kind, removable));
+      li.appendChild(b);
+    }
+    $(KINDS[kind].clear).hidden = !$(KINDS[kind].list).querySelector('button');
+  }
+
+  function showFiles(status) {
+    Object.entries({ 'CSV': status.csv, '帳票': status.slip }).forEach(([kind, files]) => {
+      $(KINDS[kind].list).textContent = '';
+      $(KINDS[kind].clear).hidden = true;
+      files.forEach(f => fill(item(kind), kind, `${f.name}：${f.count}件`, '', f.name));
+    });
+  }
+
+  function showMessage(text, cls) {
+    $('result').textContent = text;
+    $('result').className = cls || '';
+  }
+
+  /** 消す前の確認。「消す」を押したときだけ true */
+  const ask = text => new Promise(ok => {
+    const d = $('ask');
+    $('askText').textContent = text;
+    d.returnValue = '';
+    d.addEventListener('close', () => ok(d.returnValue === 'yes'), { once: true });
+    d.showModal();
+  });
+  $('askYes').addEventListener('click', () => $('ask').close('yes'));
+  $('askNo').addEventListener('click', () => $('ask').close(''));
+
+  const KEEP = '照合結果があれば、日時付きのシートに残します。パソコンにある元のファイルは消えません。';
+
+  /** name があればそのファイルだけ、なければその種類をすべて消す */
+  async function remove(kind, name) {
+    const what = name ? `「${name}」のデータを` : `${KINDS[kind].label}のデータをすべて`;
+    if (!await ask(`${what}消しますか？\nシートで直した内容も消えます。${KEEP}`)) return;
+    await busy(async () => {
+      try {
+        const r = name ? await call('removeStocktakeFile', kind, name) : await call('clearStocktakeData', kind);
+        showFiles(r.status);
+        showMessage(`${what}消しました。` + (r.archived ? `前回の結果は「${r.archived}」に残しました。` : ''));
+      } catch (e) { showMessage(msg(e), 'err'); }
+    });
   }
 
   async function busy(fn) {
@@ -83,28 +159,26 @@
     r.readAsDataURL(file);
   });
 
-  function wire(input, list, fn) {
-    $(input).addEventListener('change', () => busy(async () => {
-      const files = [...$(input).files];
-      for (const f of files) {
-        const li = item(list, f.name + '：取込み中…');
+  Object.entries(KINDS).forEach(([kind, k]) => {
+    $(k.clear).addEventListener('click', () => remove(kind));
+    $(k.input).addEventListener('change', () => busy(async () => {
+      showMessage(''); // 取込み前の照合の件数を残さない
+      for (const f of [...$(k.input).files]) {
+        const li = item(kind);
+        fill(li, kind, f.name + '：取込み中…');
         try {
           if (!f.size) throw new Error('空のファイルです');
           if (f.size > 20 * 1024 * 1024) throw new Error('20MBを超えています。分割してください');
           // ファイルの種類はサーバー側で中身から判定する
-          const r = await call(fn, { name: f.name, base64: await toBase64(f) });
-          li.textContent = `${r.name}：${r.count}件` + (r.check ? `（要確認 ${r.check}件）` : '') + (r.note ? '。' + r.note : '');
-          li.className = r.check || !r.count ? 'warn' : '';
+          const r = await call(k.fn, { name: f.name, base64: await toBase64(f) });
+          fill(li, kind, `${r.name}：${r.count}件` + (r.note ? '。' + r.note : ''), r.warn ? 'warn' : '', r.count ? r.name : '');
         } catch (e) {
-          li.textContent = `${f.name}：${msg(e)}`;
-          li.className = 'err';
+          fill(li, kind, `${f.name}：${msg(e)}`, 'err');
         }
       }
-      $(input).value = '';
+      $(k.input).value = '';
     }));
-  }
-  wire('csv', 'csvList', 'importHandyCsv');
-  wire('slip', 'slipList', 'importSlipScan');
+  });
 
   $('run').addEventListener('click', () => busy(async () => {
     const box = $('result');
@@ -137,22 +211,18 @@
   document.querySelectorAll('[data-sheet]').forEach(b =>
     b.addEventListener('click', () => call('showStocktakeSheet', b.dataset.sheet)));
 
-  $('reset').addEventListener('click', () => { $('confirm').hidden = false; });
-  $('resetNo').addEventListener('click', () => { $('confirm').hidden = true; });
-  $('resetYes').addEventListener('click', () => busy(async () => {
-    try {
-      const name = await call('startNewStocktake');
-      $('csvList').textContent = $('slipList').textContent = '';
-      $('result').className = '';
-      $('result').textContent = name ? `前回の結果を「${name}」に残しました` : '';
-      $('confirm').hidden = true;
-    } catch (e) { $('result').textContent = msg(e); $('result').className = 'err'; }
-  }));
+  $('reset').addEventListener('click', async () => {
+    if (!await ask(`ハンディと帳票のデータをすべて消して、新しい棚卸を始めますか？\n${KEEP}`)) return;
+    await busy(async () => {
+      try {
+        const name = await call('startNewStocktake');
+        showFiles({ csv: [], slip: [] });
+        showMessage('すべて消しました。' + (name ? `前回の結果は「${name}」に残しました。` : ''));
+      } catch (e) { showMessage(msg(e), 'err'); }
+    });
+  });
 
-  call('getStocktakeStatus').then(s => {
-    s.csv.forEach(f => item('csvList', `${f.name}：${f.count}件`));
-    s.slip.forEach(f => item('slipList', `${f.name}：${f.count}件`));
-  }).catch(e => item('csvList', msg(e), 'err'));
+  call('getStocktakeStatus').then(showFiles).catch(e => showMessage(msg(e), 'err'));
 </script>
 </body>
 </html>
