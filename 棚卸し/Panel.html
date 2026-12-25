@@ -21,9 +21,9 @@
   .fill { background:var(--bad); border:0; color:#fff; font-weight:700; }
   .plain { background:none; border:1px solid var(--line); color:var(--ink); }
   ul { list-style:none; margin:8px 0 0; padding:0; font-size:12px; }
-  li { display:flex; align-items:flex-start; gap:8px; padding:5px 0; border-top:1px solid #edf1f3; }
-  li span { flex:1; min-width:0; overflow-wrap:anywhere; }
-  li button { flex:none; width:auto; min-height:24px; padding:0 8px; font-size:12px; color:var(--bad); background:none; border:1px solid var(--line); }
+  li { padding:5px 0; border-top:1px solid #edf1f3; overflow-wrap:anywhere; }
+  .state { margin:8px 0 0; }
+  .state:empty, ul:empty { margin:0; }
   .err { color:var(--bad); }
   .warn { color:#805500; }
   table { width:100%; border-collapse:collapse; margin-top:10px; }
@@ -43,14 +43,16 @@
   <h2>1. ハンディのCSV</h2>
   <p>複数選べます。同じIDは合計します。</p>
   <label class="pick">CSVを選ぶ<input type="file" id="csv" accept=".csv,.txt,.tsv,text/csv" multiple></label>
-  <ul id="csvList" aria-live="polite"></ul>
+  <p class="state" id="csvState" aria-live="polite"></p>
+  <ul class="err" id="csvErrors" aria-live="polite"></ul>
   <button class="link danger" id="csvClear" hidden>ハンディのデータをすべて消す</button>
 </section>
 <section>
   <h2>2. スキャンした帳票</h2>
   <p>PDF・JPG・PNG・GIF。1ファイル2MB以下がおすすめです。</p>
   <label class="pick">帳票を選ぶ<input type="file" id="slip" accept=".pdf,.jpg,.jpeg,.png,.gif,application/pdf,image/jpeg,image/png,image/gif" multiple></label>
-  <ul id="slipList" aria-live="polite"></ul>
+  <p class="state" id="slipState" aria-live="polite"></p>
+  <ul class="err" id="slipErrors" aria-live="polite"></ul>
   <button class="link danger" id="slipClear" hidden>帳票のデータをすべて消す</button>
   <button class="link" data-sheet="帳票">帳票シートで読み取りを確かめる</button>
 </section>
@@ -81,39 +83,34 @@
 
   // 取込みの種類ごとの画面の部品。キーはサーバー側の「種類」と同じ
   const KINDS = {
-    'CSV': { input: 'csv', list: 'csvList', clear: 'csvClear', label: 'ハンディ', fn: 'importHandyCsv' },
-    '帳票': { input: 'slip', list: 'slipList', clear: 'slipClear', label: '帳票', fn: 'importSlipScan' },
+    'CSV': { input: 'csv', state: 'csvState', errors: 'csvErrors', clear: 'csvClear', label: 'ハンディ', fn: 'importHandyCsv' },
+    '帳票': { input: 'slip', state: 'slipState', errors: 'slipErrors', clear: 'slipClear', label: '帳票', fn: 'importSlipScan' },
   };
 
-  function item(kind) {
-    const li = document.createElement('li');
-    $(KINDS[kind].list).appendChild(li);
-    return li;
+  // 取り込んだファイルの名前・件数・中身は出さない。出すのは、取込み済みかどうかと、失敗の理由だけ
+  function showState(kind, text) {
+    $(KINDS[kind].state).textContent = text;
   }
 
-  /** 一覧の1行を書く。removable（取込み済みのファイル名）があれば「消す」ボタンを付ける */
-  function fill(li, kind, text, cls, removable) {
-    li.textContent = '';
-    li.className = cls || '';
-    const span = document.createElement('span');
-    span.textContent = text;
-    li.appendChild(span);
-    if (removable) {
-      const b = document.createElement('button');
-      b.textContent = '消す';
-      b.setAttribute('aria-label', `${removable}を消す`);
-      b.addEventListener('click', () => remove(kind, removable));
-      li.appendChild(b);
-    }
-    $(KINDS[kind].clear).hidden = !$(KINDS[kind].list).querySelector('button');
+  /** データがあるときだけ「すべて消す」ボタンを出す */
+  function setImported(kind, imported) {
+    $(KINDS[kind].clear).hidden = !imported;
+    showState(kind, imported ? '取込み済み' : '');
   }
+  const isImported = kind => !$(KINDS[kind].clear).hidden;
 
-  function showFiles(status) {
+  function showStatus(status) {
     Object.entries({ 'CSV': status.csv, '帳票': status.slip }).forEach(([kind, files]) => {
-      $(KINDS[kind].list).textContent = '';
-      $(KINDS[kind].clear).hidden = true;
-      files.forEach(f => fill(item(kind), kind, `${f.name}：${f.count}件`, '', f.name));
+      $(KINDS[kind].errors).textContent = '';
+      setImported(kind, files.length > 0);
     });
+  }
+
+  /** 取り込めなかったファイルと理由。どれを選び直すか分かるように、失敗したときだけ名前を出す */
+  function showError(kind, name, reason) {
+    const li = document.createElement('li');
+    li.textContent = `${name}：${reason}`;
+    $(KINDS[kind].errors).appendChild(li);
   }
 
   function showMessage(text, cls) {
@@ -136,14 +133,14 @@
 
   const KEEP = '照合結果があれば、日時付きのシートに残します。パソコンにある元のファイルは消えません。';
 
-  /** name があればそのファイルだけ、なければその種類をすべて消す */
-  async function remove(kind, name) {
-    const what = name ? `「${name}」のデータを` : `${KINDS[kind].label}のデータをすべて`;
+  /** その種類の取込みデータをすべて消す */
+  async function remove(kind) {
+    const what = `${KINDS[kind].label}のデータをすべて`;
     if (!await ask(`${what}消しますか？\nシートで直した内容も消えます。${KEEP}`)) return;
     await busy(async () => {
       try {
-        const r = name ? await call('removeStocktakeFile', kind, name) : await call('clearStocktakeData', kind);
-        showFiles(r.status);
+        const r = await call('clearStocktakeData', kind);
+        showStatus(r.status);
         showMessage(`${what}消しました。` + (r.archived ? `前回の結果は「${r.archived}」に残しました。` : ''));
       } catch (e) { showMessage(msg(e), 'err'); }
     });
@@ -165,26 +162,32 @@
     $(k.clear).addEventListener('click', () => remove(kind));
     $(k.input).addEventListener('change', () => busy(async () => {
       showMessage(''); // 取込み前の照合の件数を残さない
-      for (const f of [...$(k.input).files]) {
-        const li = item(kind);
-        fill(li, kind, f.name + '：取込み中…');
+      $(k.errors).textContent = '';
+      let imported = isImported(kind);
+      let doubtful = false;
+      const files = [...$(k.input).files];
+      for (const [i, f] of files.entries()) {
+        showState(kind, `取込み中…（${i + 1}/${files.length}）`);
         try {
           if (!f.size) throw new Error('空のファイルです');
           if (f.size > 20 * 1024 * 1024) throw new Error('20MBを超えています。分割してください');
           // ファイルの種類はサーバー側で中身から判定する
           const r = await call(k.fn, { name: f.name, base64: await toBase64(f) });
-          fill(li, kind, `${r.name}：${r.count}件` + (r.note ? '。' + r.note : ''), r.warn ? 'warn' : '',
-            r.count && !r.reused ? r.name : ''); // 取込み済みなら「消す」は元の行にある
+          if (!r.count) throw new Error(r.note);
+          imported = true;
+          doubtful = doubtful || r.warn;
         } catch (e) {
-          fill(li, kind, `${f.name}：${msg(e)}`, 'err');
+          showError(kind, f.name, msg(e));
         }
       }
+      setImported(kind, imported);
+      if (doubtful) showState(kind, '取込み済み。確認が必要な行は、照合結果の備考に出ます。');
       $(k.input).value = '';
     }));
   });
 
   $('run').addEventListener('click', async () => {
-    const missing = Object.values(KINDS).filter(k => !$(k.list).querySelector('button')).map(k => k.label);
+    const missing = Object.keys(KINDS).filter(kind => !isImported(kind)).map(kind => KINDS[kind].label);
     if (missing.length === 1 && !await ask(
       `${missing[0]}がまだ取り込まれていません。\nこのまま照合して失敗すると、前の照合結果がない場合は、取り込んだデータがすべて消えます。`,
       '照合する')) return;
@@ -213,8 +216,8 @@
       box.appendChild(t);
     } catch (e) {
       showMessage(msg(e), 'err');
-      // 失敗すると取込みデータが消えることがあるので、一覧を今の状態に合わせる
-      await call('getStocktakeStatus').then(showFiles, () => {});
+      // 失敗すると取込みデータが消えることがあるので、画面を今の状態に合わせる
+      await call('getStocktakeStatus').then(showStatus, () => {});
       return;
     }
     box.className = '';
@@ -228,7 +231,7 @@
     await busy(async () => {
       try {
         const name = await call('startNewStocktake');
-        showFiles({ csv: [], slip: [] });
+        showStatus({ csv: [], slip: [] });
         showMessage('すべて消しました。' + (name ? `前回の結果は「${name}」に残しました。` : ''));
       } catch (e) { showMessage(msg(e), 'err'); }
     });
@@ -237,12 +240,12 @@
   /** 開いたとき、照合されずに残っている取込みデータがあれば、消すか続けるかを選んでもらう */
   async function start() {
     const s = await call('getStocktakeStatus');
-    showFiles(s);
+    showStatus(s);
     if (s.done || !(s.csv.length || s.slip.length)) return;
     if (!await ask('照合されていない取込みデータが残っています。\nハンディと帳票のデータを両方消して、最初から始めますか？作業の途中なら「続ける」を選んでください。', '消す', '続ける')) return;
     await busy(async () => {
       await call('startNewStocktake');
-      showFiles({ csv: [], slip: [] });
+      showStatus({ csv: [], slip: [] });
       showMessage('すべて消しました。');
     });
   }
