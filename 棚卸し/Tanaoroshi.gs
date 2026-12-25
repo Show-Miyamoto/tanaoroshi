@@ -2,12 +2,12 @@
  * 棚卸照合アプリ（スプレッドシートにバインドした Apps Script）
  *
  *   ハンディCSV ──→「ハンディ」シート ─┐
- *                                     ├─ IDで照合 →「照合結果」シート
+ *                                     ├─ JANコードで照合 →「照合結果」シート
  *   スキャンPDF → OCR →「帳票」シート ─┘
  *
- * 照合のキーはIDだけ。IDごとに数量を合計し、「実数 − 帳票数」で過不足を出す。
- * 取り込んだIDはすべて照合する。読み取りがあやしい行も除外せず、備考で知らせる。
- * ハンディCSVのIDと数量以外の列（読取日時など）は照合に使わず、「元の値」に残す。
+ * ハンディからはJANコード・商品名・理論在庫数を、帳票からはJANコードだけを取り出す。
+ * 両方にあるJANコードを「一致」、片方にしかないものを「帳票になし」「ハンディになし」とする。
+ * 取り込んだJANコードはすべて照合する。読み取りがあやしい行も除外せず、備考で知らせる。
  *
  * 照合はデータベースのトランザクションのように扱う。
  *   - 成功したら確定：「照合結果」を書き、取込みデータも残す
@@ -32,40 +32,50 @@ const ST = {
 };
 
 const ST_HEAD = {
-  [ST.COUNT]: ['ID', '数量', '元の値', 'ファイル', 'CSV行'],
-  [ST.SLIP]: ['ID', '品名（参考）', '帳票数', '読取った行', 'ファイル', '備考'],
-  [ST.RAW]: ['ファイル', '行', '検出ID', '原文'],
-  [ST.RESULT]: ['ID', '品名（参考）', '帳票数', '実数', '差異', '判定', '備考'],
+  [ST.COUNT]: ['JANコード', '商品名', '理論在庫数', '元の値', 'ファイル', 'CSV行'],
+  [ST.SLIP]: ['JANコード', '読取った行', 'ファイル', '備考'],
+  [ST.RAW]: ['ファイル', '行', '検出JAN', '原文'],
+  [ST.RESULT]: ['JANコード', '商品名', '理論在庫数', '判定', '備考'],
   [ST.IMPORTS]: ['日時', '種類', 'ファイル', '件数', 'ハッシュ'],
 };
 
-/** 文字列として書き込む列。数値や日付への自動変換を防ぎ、IDの先頭の0も残す */
+/** 文字列として書き込む列。数値や日付への自動変換を防ぎ、JANコードの先頭の0も残す */
 const ST_TEXT_COLS = {
-  [ST.COUNT]: [1, 3, 4],
-  [ST.SLIP]: [1, 2, 4, 5, 6],
+  [ST.COUNT]: [1, 2, 4, 5],
+  [ST.SLIP]: [1, 2, 3, 4],
   [ST.RAW]: [1, 3, 4],
-  [ST.RESULT]: [1, 2, 7],
+  [ST.RESULT]: [1, 2, 5],
   [ST.IMPORTS]: [2, 3, 5],
 };
 
 /** 取込みの種類ごとの、データが入るシート */
 const ST_KIND_SHEETS = { 'CSV': [ST.COUNT], '帳票': [ST.SLIP, ST.RAW] };
 
-/** 以前の版にあった「状態」列（OK／要確認の選択）の位置。残っていれば取り除く */
-const ST_OLD_STATUS_COL = { [ST.COUNT]: 3, [ST.SLIP]: 4 };
+/** 最後の1桁（検査数字）が計算と合わないJANコードの備考。両方にあれば読み違いではないので、照合結果に出さない */
+const ST_NOTE_CHECK = '最後の1桁（検査数字）が合いません。読み違いかもしれません';
 
-/** 帳票の数量が読めなかった行の備考。数量を手で入れたら、この備考は照合結果に出さない */
-const ST_NOTE_UNREAD = '数量を読み取れません';
+const ST_JAN_FORM = '13桁、または45・49で始まる8桁の数字';
 
 /** 1ファイルの上限。パネル側と同じ値にする */
 const ST_MAX_BYTES = 20 * 1024 * 1024;
 
+const ST_TARGETS = '照合対象JAN';
+
+/**
+ * CSVから取り出す列。head は見出しの探し方で、上にあるものほど優先する。
+ * 「実在庫数」や「理論在庫金額」を理論在庫数と取り違えないよう、狭く書く
+ */
+const ST_CSV_COLS = {
+  jan: { label: 'JANコード', config: 'CSVのJANコード列', head: [/^JAN(コード)?$/i, /JAN/i, /EAN|GTIN/i, /バーコード/] },
+  name: { label: '商品名', config: 'CSVの商品名列', head: [/^(商品名|品名)$/, /商品名|品名/] },
+  stock: { label: '理論在庫数', config: 'CSVの理論在庫数列', head: [/^理論在庫(数|数量)?$/, /理論(?!.*[額価])/, /^(帳簿)?在庫(数|数量)?$/] },
+};
+
 const ST_DEFAULTS = [
-  ['IDの形式（正規表現）', '[A-Z]{1,4}-?\\d{3,10}|\\d{13}', 'A001、AB-1234、13桁JANなどに一致。自社のIDに合わせて狭めるほど誤検出が減ります'],
-  ['照合対象ID', '', '空欄=全件。絞るときは A001,A002 のようにカンマ区切り'],
-  ['CSVのID列', 1, '左から何列目か'],
-  ['CSVの数量列', 2, '左から何列目か。0 = 数量列なし（1行を1個と数える）'],
-  ['帳票の数量の位置', 1, 'IDより右にある数値のうち、右端から何番目か。右端が金額なら 2 など'],
+  [ST_TARGETS, '', '空欄=全件。絞るときは 4912345670012,49123456 のようにカンマ区切り'],
+  [ST_CSV_COLS.jan.config, '', '空欄=見出しから自動で探す。見つからないときは、左から何列目かを数字で入れる'],
+  [ST_CSV_COLS.name.config, '', '空欄=見出しから自動で探す。0 = 商品名の列なし'],
+  [ST_CSV_COLS.stock.config, '', '空欄=見出しから自動で探す。0 = 理論在庫数の列なし'],
 ];
 
 // ───────────────────────── メニューと初期設定 ─────────────────────────
@@ -88,14 +98,17 @@ function openStocktakePanel() {
 
 /** 足りないシートだけを作る。何度実行しても取り込んだデータは消えない */
 function initStocktake() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  if (stOldStatusSheets_().length) stLocked_(() => {}); // 古い「状態」列は stLocked_ が取り除く
+  if (stHasOldSheets_()) stLocked_(() => {}); // 以前の版のシートは stLocked_ が別名にして残す
+  stCreateSheets_();
+}
 
+function stCreateSheets_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
   if (!ss.getSheetByName(ST.CONFIG)) {
     const s = ss.insertSheet(ST.CONFIG);
     s.getRange('B:B').setNumberFormat('@');
     s.getRange(1, 1, 1, 3).setValues([['項目', '値', '説明']]).setFontWeight('bold');
-    s.getRange(2, 1, ST_DEFAULTS.length, 3).setValues(ST_DEFAULTS.map(r => [r[0], String(r[1]), r[2]]));
+    s.getRange(2, 1, ST_DEFAULTS.length, 3).setValues(ST_DEFAULTS);
     s.setColumnWidth(1, 180).setColumnWidth(2, 260).setColumnWidth(3, 520);
     s.setFrozenRows(1);
   }
@@ -110,33 +123,44 @@ function initStocktake() {
   });
 }
 
+/** IDと数量で照合していた以前の版のシートがあるか。列の並びが違うので、そのままでは使えない */
+function stHasOldSheets_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const cell = (name, row, col) => {
+    const s = ss.getSheetByName(name);
+    return s ? String(s.getRange(row, col).getValue()) : '';
+  };
+  return [ST.COUNT, ST.SLIP, ST.RESULT].some(name => cell(name, 1, 1) === 'ID') ||
+    cell(ST.RAW, 1, 3) === '検出ID' || cell(ST.CONFIG, 2, 1) === 'IDの形式（正規表現）';
+}
+
+/** 以前の版のシートを「旧_」で始まる名前に変えて残し、今の版のシートを作る。中身のないシートだけは消す */
+function stSetAsideOldSheets_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const old = Object.values(ST).map(name => ss.getSheetByName(name)).filter(Boolean);
+  const stamp = stStamp_();
+  old.forEach(s => s.setName(stFreeSheetName_(`旧_${s.getName()}_${stamp}`)));
+  stCreateSheets_();
+  old.filter(s => s.getLastRow() < 2).forEach(s => ss.deleteSheet(s));
+}
+
 function stConfig_() {
   const rows = stRows_(ST.CONFIG);
-  const get = i => {
-    const hit = rows.find(r => r[0] === ST_DEFAULTS[i][0]);
-    return String(hit ? hit[1] : ST_DEFAULTS[i][1]).trim();
+  const get = label => {
+    const hit = rows.find(r => r[0] === label);
+    return String(hit ? hit[1] : '').normalize('NFKC').trim();
   };
-  const int = (i, min) => {
-    const n = Number(get(i));
-    if (!Number.isInteger(n) || n < min) {
-      throw new Error(`「${ST.CONFIG}」シートの「${ST_DEFAULTS[i][0]}」は${min}以上の整数にしてください`);
+  const cols = {};
+  Object.keys(ST_CSV_COLS).forEach(key => {
+    const { config } = ST_CSV_COLS[key];
+    const min = key === 'jan' ? 1 : 0;
+    const v = get(config);
+    if (v !== '' && !(/^\d+$/.test(v) && Number(v) >= min)) {
+      throw new Error(`「${ST.CONFIG}」シートの「${config}」は、空欄か${min}以上の整数にしてください`);
     }
-    return n;
-  };
-  const pattern = get(0);
-  if (!pattern) throw new Error('IDの形式（正規表現）が空欄です');
-  try {
-    new RegExp(`^(?:${pattern})$`);
-  } catch (e) {
-    throw new Error('IDの形式（正規表現）に誤りがあります: ' + pattern);
-  }
-  return {
-    pattern,
-    targets: get(1).split(/[,、\s]+/).map(stNormId_).filter(String),
-    csvId: int(2, 1),
-    csvQty: int(3, 0),
-    slipQty: int(4, 1),
-  };
+    cols[key] = v === '' ? null : Number(v);
+  });
+  return { targets: get(ST_TARGETS).split(/[,、\s]+/).map(stNormJan_).filter(String), cols };
 }
 
 // ───────────────────────── パネルから呼ばれる関数 ─────────────────────────
@@ -162,21 +186,19 @@ function importHandyCsv(file) {
     } catch (e) {
       throw new Error('CSVとして読めませんでした。ハンディから出力したファイルか確認してください');
     }
-    const parsed = stParseCount_(table, cfg);
-    if (!parsed.rows.length) throw new Error('取り込める行がありません。「照合設定」のCSV列番号を確認してください');
+    const rows = stParseCount_(table, cfg);
 
-    stAppend_(ST.COUNT, parsed.rows.map(r => [r.id, r.qty, r.raw, name, r.line]));
-    stAppend_(ST.IMPORTS, [[new Date(), 'CSV', name, parsed.rows.length, hash]]);
-    const oddId = parsed.rows.filter(r => !r.idOk).length;
-    const noQty = parsed.rows.filter(r => r.qty === '').length;
+    stAppend_(ST.COUNT, rows.map(r => [r.jan, r.name, r.stock, r.raw, name, r.line]));
+    stAppend_(ST.IMPORTS, [[new Date(), 'CSV', name, rows.length, hash]]);
+    const oddJan = rows.filter(r => !stIsJan_(r.jan)).length;
+    const noStock = cfg.cols.stock === 0 ? 0 : rows.filter(r => r.stock === '').length;
     return {
       name,
-      count: parsed.rows.length,
-      warn: oddId + noQty > 0,
+      count: rows.length,
+      warn: oddJan + noStock > 0,
       note: [
-        parsed.header && `1行目「${parsed.header}」は見出しとして除外`,
-        oddId && `IDの形式に合わない行 ${oddId}件（そのまま照合します）`,
-        noQty && `数量を読めない行 ${noQty}件（「${ST.COUNT}」シートの数量に数字を入れてください）`,
+        oddJan && `JANコードがあやしい行 ${oddJan}件`,
+        noStock && `理論在庫数を読めない行 ${noStock}件`,
       ].filter(Boolean).join('。'),
     };
   });
@@ -192,25 +214,26 @@ function importSlipScan(file) {
     const reused = stReuse_('帳票', hash);
     if (reused) return reused;
     const name = stUniqueName_('帳票', original);
-    const cfg = stConfig_();
 
     const lines = stOcrLines_(Utilities.newBlob(bytes, mime, name));
     if (!lines.length) throw new Error('文字を読み取れませんでした。解像度や向きを確認してください');
 
-    const parsed = stParseSlip_(lines, cfg);
-    stAppend_(ST.RAW, lines.map((t, i) => [name, i + 1, parsed.lineIds[i].join(' / '), t]));
-    stAppend_(ST.SLIP, parsed.rows.map(r => [r.id, r.name, r.qty, r.source, name, r.note]));
-    if (parsed.rows.length) {
-      stAppend_(ST.IMPORTS, [[new Date(), '帳票', name, parsed.rows.length, hash]]);
-    }
-    const doubtful = parsed.rows.filter(r => r.note).length;
+    const found = lines.map(stFindJans_);
+    const rows = [];
+    found.forEach((jans, i) => jans.forEach(jan => {
+      rows.push([jan, lines[i], name, stIsJan_(jan) ? '' : ST_NOTE_CHECK]);
+    }));
+    stAppend_(ST.RAW, lines.map((t, i) => [name, i + 1, found[i].join(' / '), t]));
+    stAppend_(ST.SLIP, rows);
+    if (rows.length) stAppend_(ST.IMPORTS, [[new Date(), '帳票', name, rows.length, hash]]);
+    const doubtful = rows.filter(r => r[3]).length;
     return {
       name,
-      count: parsed.rows.length,
-      warn: !parsed.rows.length || doubtful > 0,
-      note: !parsed.rows.length
-        ? 'IDが見つかりません。「OCR原文」を見て「照合設定」のIDの形式を直し、もう一度取り込んでください'
-        : doubtful ? `読み取りがあやしい行 ${doubtful}件（「${ST.SLIP}」シートの備考を見てください）` : '',
+      count: rows.length,
+      warn: !rows.length || doubtful > 0,
+      note: !rows.length
+        ? `JANコード（${ST_JAN_FORM}）が見つかりません。「${ST.RAW}」シートで、数字が読めているか確認してください`
+        : doubtful ? `JANコードがあやしい行 ${doubtful}件` : '',
     };
   });
 }
@@ -222,15 +245,15 @@ function runReconcile() {
     let writing = false;
     try {
       const cfg = stConfig_();
-      const counts = stRows_(ST.COUNT).map(r => ({ id: r[0], qty: r[1] }));
-      const slips = stRows_(ST.SLIP).map(r => ({ id: r[0], name: r[1], qty: r[2], note: r[5] }));
+      const counts = stRows_(ST.COUNT).map(r => ({ jan: r[0], name: r[1], stock: r[2] }));
+      const slips = stRows_(ST.SLIP).map(r => ({ jan: r[0], note: r[3] }));
       if (!counts.length) throw new Error('ハンディのCSVがまだ取り込まれていません');
       if (!slips.length) throw new Error('帳票がまだ取り込まれていません');
       const rows = stReconcile_(slips, counts, cfg);
-      if (!rows.length) throw new Error('照合できるIDがありません');
+      if (!rows.length) throw new Error('照合できるJANコードがありません');
 
       writing = true;
-      stWriteResult_(rows.map(r => [r.id, r.name, r.book, r.actual, r.diff, r.verdict, r.note]));
+      stWriteResult_(rows.map(r => [r.jan, r.name, r.stock, r.verdict, r.note]));
       SpreadsheetApp.flush(); // 書き込みの失敗をここで見つける
       stSheet_(ST.RESULT).activate();
       return Object.assign(stSummary_(rows), { targets: cfg.targets });
@@ -328,9 +351,7 @@ function stClearImports_() {
 function stArchiveResult_() {
   if (!stRows_(ST.RESULT).length) return '';
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const base = '結果_' + Utilities.formatDate(new Date(), ss.getSpreadsheetTimeZone(), 'yyyyMMdd_HHmmss');
-  let archived = base;
-  for (let n = 2; ss.getSheetByName(archived); n++) archived = `${base}_${n}`;
+  const archived = stFreeSheetName_('結果_' + stStamp_());
   stSheet_(ST.RESULT).copyTo(ss).setName(archived);
   stClear_(ST.RESULT);
   return archived;
@@ -441,29 +462,30 @@ function stDocText_(content) {
 
 // ───────────────────────── 読み取りと照合のロジック（シートに依存しない） ─────────────────────────
 
-/** 全角→半角、大文字化、ハイフンのゆれを統一 */
-function stNorm_(s) {
-  return String(s === null || s === undefined ? '' : s)
-    .normalize('NFKC')
-    .toUpperCase()
-    .replace(/([A-Z0-9])[‐‑‒–—―−ー](?=[A-Z0-9])/g, '$1-');
+/** 空白やハイフンで区切られたJANコードを数字だけにする。Excel用の ="4912…" という書き方も外す。ほかの値はそのまま返す */
+function stNormJan_(v) {
+  const s = String(v === null || v === undefined ? '' : v).normalize('NFKC').trim();
+  const digits = s.replace(/^="?([\d\s-]+)"?$/, '$1').replace(/[\s-]/g, '');
+  return /^\d+$/.test(digits) && /^[="\d]/.test(s) ? digits : s;
 }
 
-/** IDを正規化。QRに …/exec?id=A001 のURLが入っている場合はIDだけ取り出す */
-function stNormId_(s) {
-  let v = String(s === null || s === undefined ? '' : s).normalize('NFKC').trim();
-  const m = v.match(/[?&]id=([^&#\s]+)/i);
-  if (m) {
-    try { v = decodeURIComponent(m[1]); } catch (e) { v = m[1]; }
-  }
-  return stNorm_(v).trim();
+/** JANコードの桁数か。8桁は日付や伝票番号と区別できるよう、日本の短縮JAN（45・49で始まる）だけにする */
+function stIsJanForm_(jan) {
+  return /^(\d{13}|4[59]\d{6})$/.test(jan);
 }
 
-/** 数量として読めれば0以上の整数、読めなければ null */
-function stQty_(s) {
-  const v = stNorm_(s).trim();
-  if (!/^(\d+|\d{1,3}(,\d{3})+)(\.0+)?$/.test(v)) return null;
-  return Number(v.replace(/,/g, ''));
+/** 桁数と、最後の1桁（検査数字）の両方が正しいJANコードか */
+function stIsJan_(jan) {
+  if (!stIsJanForm_(jan)) return false;
+  const sum = [...jan].reverse().reduce((n, d, i) => n + Number(d) * (i % 2 ? 3 : 1), 0);
+  return sum % 10 === 0;
+}
+
+/** 理論在庫数として読めれば数値（マイナスと小数も可）、読めなければ null */
+function stStock_(s) {
+  const v = String(s === null || s === undefined ? '' : s).normalize('NFKC').trim().replace(/^[−‐–—▲△]/, '-');
+  if (!/^-?(\d+|\d{1,3}(,\d{3})+)(\.\d+)?$/.test(v)) return null;
+  return Number(v.replace(/,/g, '')) + 0;
 }
 
 function stDelimiter_(text) {
@@ -471,193 +493,203 @@ function stDelimiter_(text) {
   return first.indexOf('\t') >= 0 ? '\t' : first.indexOf(',') < 0 && first.indexOf(';') >= 0 ? ';' : ',';
 }
 
-/** CSVからIDと数量だけを取り出す。IDの形式に合わない行も残す。ほかの列は照合に使わない */
+/** 1行の中から、見出しに合う列の位置（0始まり）を探す。なければ -1 */
+function stFindCols_(cells) {
+  const heads = cells.map(c => String(c).normalize('NFKC').replace(/\s/g, ''));
+  const cols = {};
+  Object.keys(ST_CSV_COLS).forEach(key => {
+    const re = ST_CSV_COLS[key].head.find(h => heads.some(x => h.test(x)));
+    cols[key] = re ? heads.findIndex(x => re.test(x)) : -1;
+  });
+  return cols;
+}
+
+/**
+ * CSVの列の位置と、データが始まる行を決める。列は「照合設定」の指定、見出し、の順で決める。
+ * 見出しのないCSVは、1列目がJANコードなら「JANコード、商品名、理論在庫数」の順とみなす。
+ * 分からない列があれば、推測せずエラーにする
+ */
+function stCsvLayout_(table, cfg) {
+  const keys = Object.keys(ST_CSV_COLS);
+  const janAt = (row, col) => stIsJanForm_(stNormJan_((table[row] || [])[col]));
+  const firstJan = table.findIndex(r => r.some(c => stIsJanForm_(stNormJan_(c))));
+
+  // 見出しは、最初のJANコードより上にある行のうち、いちばん多くの列が見つかる行（表題の行は飛ばす）
+  let head = null;
+  let start = 0;
+  let best = 0;
+  table.slice(0, firstJan < 0 ? undefined : firstJan).forEach((cells, i) => {
+    const cols = stFindCols_(cells);
+    const score = new Set(keys.map(k => cols[k]).filter(c => c >= 0)).size;
+    if (score > best) { best = score; head = cols; start = i + 1; }
+  });
+  const plain = !head && janAt(0, 0);
+
+  const cols = {};
+  keys.forEach((key, i) => {
+    const set = cfg.cols[key];
+    cols[key] = set !== null ? set - 1 : head ? head[key] : plain ? i : -1;
+  });
+  const missing = keys.filter(k => cols[k] < 0 && cfg.cols[k] !== 0).map(k => ST_CSV_COLS[k]);
+  if (missing.length) {
+    throw new Error(`CSVの${missing.map(m => `「${m.label}」`).join('')}の列が分かりません。` +
+      `「${ST.CONFIG}」シートの${missing.map(m => `「${m.config}」`).join('')}に、左から何列目かを入れてください`);
+  }
+  // 列がすべて指定されていて見出しの言葉が分からないときは、1行目が見出しらしければ除く
+  if (!head && !janAt(0, cols.jan) && stStock_((table[0] || [])[cols.stock]) === null) start = 1;
+  return { cols, start };
+}
+
+/** CSVからJANコード・商品名・理論在庫数を取り出す。JANコードの形でない行も残す */
 function stParseCount_(table, cfg) {
-  const full = new RegExp(`^(?:${cfg.pattern})$`);
+  const { cols, start } = stCsvLayout_(table, cfg);
   const rows = [];
-  let header = '';
-  table.forEach((cols, i) => {
-    if (cols.every(c => String(c).trim() === '')) return;
-    const raw = String(cols[cfg.csvId - 1] === undefined ? '' : cols[cfg.csvId - 1]).trim();
-    const id = stNormId_(raw);
-    const qty = cfg.csvQty === 0 ? 1 : stQty_(cols[cfg.csvQty - 1]);
-    const idOk = full.test(id);
-    if (i === 0 && !idOk && (cfg.csvQty === 0 || qty === null)) {
-      header = cols.join(',');
-      return;
-    }
+  table.forEach((cells, i) => {
+    if (i < start || cells.every(c => String(c).trim() === '')) return;
+    const cell = key => String(cells[cols[key]] === undefined ? '' : cells[cols[key]]).trim();
+    const stock = stStock_(cell('stock'));
     rows.push({
-      id,
-      qty: qty === null ? '' : qty,
-      idOk,
-      raw: cols.join(','),
+      jan: stNormJan_(cell('jan')),
+      name: cell('name'),
+      stock: stock === null ? '' : stock,
+      raw: cells.join(','),
       line: i + 1,
     });
   });
-  return { rows, header };
-}
-
-/** 1区間から数値を順に取り出す（0.5mm、500ml、A4、日付などは数量とみなさない） */
-function stNumbers_(segment) {
-  const s = segment.replace(/(\d)\s*(?:PCS|PC|EA)(?![A-Z0-9])/g, '$1 ');
-  const re = /(?<![A-Z0-9.,\-\/])\d[\d,]*(?:\.\d+)?(?![\d.,]*[A-Z\d\-\/])/g;
-  return [...s.matchAll(re)].map(m => ({ text: m[0], index: m.index, value: stQty_(m[0].replace(/,$/, '')) }));
+  if (!rows.some(r => stIsJanForm_(r.jan))) {
+    throw new Error(`JANコード（${ST_JAN_FORM}）が1件もありません。「${ST.CONFIG}」シートの列番号を確認してください。` +
+      'Excelで保存し直したCSVは「4.9E+12」のように桁が崩れるので、ハンディから出力したままのファイルを選んでください');
+  }
+  return rows;
 }
 
 /**
- * OCRの行からIDと数量を取り出す。
- * どの行も照合に使う。推測が入る行には、その理由を備考（note）に書く。
+ * OCRの1行からJANコードだけを、左から順に取り出す。品名・数量・日付などは読まない。
+ * 13桁の数字は、検査数字が合わなくても読み違いの可能性があるので取り出す。
+ * 区切られた数字や8桁の数字は、ほかの番号と区別するため、検査数字などで確かめてから取り出す
  */
-function stParseSlip_(lines, cfg) {
-  const re = new RegExp(`(?<![A-Z0-9])(?:${cfg.pattern})(?![A-Z0-9])`, 'g');
-  const norm = lines.map(stNorm_);
-  const hits = norm.map(l => [...l.matchAll(re)].filter(m => m[0]));
-  const rows = [];
-
-  norm.forEach((line, i) => {
-    hits[i].forEach((m, k) => {
-      const next = hits[i][k + 1];
-      const seg = line.slice(m.index + m[0].length, next ? next.index : undefined);
-      const nums = stNumbers_(seg);
-      const pick = nums[nums.length - cfg.slipQty];
-      const row = { id: m[0], name: '', qty: '', source: lines[i], note: '' };
-
-      if (pick && pick.value !== null) {
-        row.qty = pick.value;
-        row.name = seg.slice(0, pick.index).trim();
-        if (hits[i].length > 1) {
-          row.note = '1行に複数のIDがあります';
-        } else if (/[^\s\d¥\\:|]$/.test(seg.slice(0, pick.index))) {
-          // 「長形3号」のように文字に続く数字は、品名の一部かもしれない
-          row.note = '品名の中の数字かもしれません';
-        }
-        row.unit = /^\S/.test(seg.slice(pick.index + pick.text.length));
-      } else {
-        row.name = seg.trim();
-        row.note = ST_NOTE_UNREAD;
-        // セルが別々の行に分かれた場合：次のIDまで（最大5行）から候補を探す
-        if (!next) {
-          const tail = [];
-          for (let j = i + 1; j < lines.length && j <= i + 5 && !hits[j].length; j++) tail.push(norm[j]);
-          const cand = stNumbers_(tail.join(' '));
-          const c = cand[cand.length - cfg.slipQty];
-          if (c && c.value !== null) {
-            row.qty = c.value;
-            row.note = '数量は次の行からの推定です';
-            row.source = [lines[i]].concat(lines.slice(i + 1, i + 1 + tail.length)).join(' ⏎ ');
-          }
-        }
-      }
-      row.name = row.name.replace(/\s+/g, ' ');
-      rows.push(row);
+function stFindJans_(line) {
+  let rest = String(line).normalize('NFKC').replace(/[‐‑‒–—―−]/g, '-').replace(/(JAN|EAN)(?=\d)/gi, '$1 ');
+  // 13桁の法人番号と、インボイスの登録番号（T＋13桁）はJANコードではない
+  rest = rest.replace(/(法人番号|登録番号)[^\dT]{0,4}T? ?\d(?:[ -]?\d){12}(?!\d)/gi, m => '#'.repeat(m.length));
+  const hits = [];
+  const take = (re, ok) => {
+    rest = rest.replace(re, (m, at) => {
+      const jan = m.replace(/\D/g, '');
+      if (!ok(jan)) return m;
+      hits.push({ jan, at });
+      return '#'.repeat(m.length); // 同じ数字を2回取り出さない
     });
-  });
-
-  // 数量欄が欠けて「用紙 500枚」の500を拾った行を見つける：単位の有無が多数派と違えば備考に書く
-  const ok = rows.filter(r => !r.note);
-  const withUnit = ok.filter(r => r.unit).length;
-  if (withUnit * 2 !== ok.length) {
-    const major = withUnit * 2 > ok.length;
-    ok.filter(r => r.unit !== major).forEach(r => { r.note = '単位の付き方が他の行と違います'; });
-  }
-  return { rows, lineIds: hits.map(h => h.map(m => m[0])) };
+  };
+  take(/(?<!\d)4[59]\d{11}(?!\d)/g, stIsJan_); // バーコードの線が文字に化けて、番号にくっついていてもよい
+  take(/(?<![A-Z\d]|(?<![A-Z])T )\d{13}(?![A-Z\d])/gi, () => true);
+  take(/(?<![A-Z\d])\d \d{6} \d{6}(?![A-Z\d])/gi, jan => stIsJan_(jan) || /^4[59]/.test(jan)); // バーコードの下の数字の並び
+  take(/(?<![A-Z\d])4[ -]?[59](?:[ -]?\d){11}(?![A-Z\d])/gi, stIsJan_);
+  take(/(?<![A-Z\d.,-])4[59]\d\d ?\d{4}(?![A-Z\d-]|[.,]\d)/gi, stIsJan_);
+  return hits.sort((a, b) => a.at - b.at).map(h => h.jan);
 }
 
-const ST_VERDICTS = ['照合不可', '不足', '過剰', '未カウント', '帳票になし', '一致'];
+const ST_VERDICTS = ['照合不可', '帳票になし', 'ハンディになし', '一致'];
 const ST_COLORS = {
   '照合不可': '#fff2cc',
-  '不足': '#f4cccc',
-  '過剰': '#cfe2f3',
-  '未カウント': '#fce5cd',
-  '帳票になし': '#d9d2e9',
+  '帳票になし': '#f4cccc',
+  'ハンディになし': '#cfe2f3',
 };
 
-/** OCRで取り違えやすい文字をそろえたキー（候補の提示だけに使う。自動では同一視しない） */
-function stLookalike_(id) {
-  return id.replace(/[-\s]/g, '').replace(/[OQD]/g, '0').replace(/[IL]/g, '1')
-    .replace(/Z/g, '2').replace(/S/g, '5').replace(/B/g, '8').replace(/G/g, '6');
+/** 1桁だけ違うか、隣どうしの2桁が入れ替わっているか（候補の提示だけに使う。自動では同一視しない） */
+function stLooksLike_(a, b) {
+  if (a.length !== b.length) return false;
+  const diff = [];
+  for (let i = 0; i < a.length && diff.length < 3; i++) if (a[i] !== b[i]) diff.push(i);
+  const [i, j] = diff;
+  return diff.length === 1 || (diff.length === 2 && j === i + 1 && a[i] === b[j] && a[j] === b[i]);
 }
 
 /**
- * IDをキーに集計し、すべてのIDに判定を付ける。差異 = 実数 − 帳票数（マイナスが不足）
- * 「照合不可」は、両方にあるのに数量が数字でないなど、比べようがないときだけ
+ * JANコードをキーにまとめ、すべてのJANコードに判定を付ける。
+ * 商品名と理論在庫数はハンディの値。帳票から分かるのは、JANコードがあるかどうかだけ
  */
 function stReconcile_(slips, counts, cfg) {
   const { targets } = cfg;
-  const full = new RegExp(`^(?:${cfg.pattern})$`);
-  const empty = id => ({ id, name: '', book: 0, actual: 0, slipRows: 0, countRows: 0, slipNotes: [] });
+  const empty = jan => ({ jan, name: '', stocks: [], badStock: false, slipRows: 0, countRows: 0, slipNotes: [], like: [] });
   const map = new Map();
-  const add = (side, rec) => {
-    const id = stNormId_(rec.id);
-    const qty = stQty_(rec.qty);
-    if (!id && qty === null) return;
-    if (!map.has(id)) map.set(id, empty(id));
-    const e = map.get(id);
-    if (side === 'book') e.slipRows++; else e.countRows++;
-    if (qty !== null) e[side] += qty; else e[side + 'Unread'] = true;
-    if (rec.name && !e.name) e.name = String(rec.name);
-    const note = String(rec.note || '').trim();
-    if (note && note !== ST_NOTE_UNREAD && !e.slipNotes.includes(note)) e.slipNotes.push(note);
+  const entry = jan => {
+    if (!map.has(jan)) map.set(jan, empty(jan));
+    return map.get(jan);
   };
-  slips.forEach(r => add('book', r));
-  counts.forEach(r => add('actual', r));
+  counts.forEach(r => {
+    const jan = stNormJan_(r.jan);
+    const name = String(r.name).trim();
+    if (!jan && !name && r.stock === '') return;
+    const e = entry(jan);
+    e.countRows++;
+    if (!e.name) e.name = name;
+    const stock = stStock_(r.stock);
+    if (stock === null) e.badStock = true;
+    else if (!e.stocks.includes(stock)) e.stocks.push(stock);
+  });
+  slips.forEach(r => {
+    const jan = stNormJan_(r.jan);
+    if (!jan) return; // 読み違いの行は、JANコードを消せば照合から外せる
+    const e = entry(jan);
+    e.slipRows++;
+    const note = String(r.note || '').trim();
+    if (note && note !== ST_NOTE_CHECK && !e.slipNotes.includes(note)) e.slipNotes.push(note);
+  });
 
   let list = [...map.values()];
-  const found = new Set(list.map(e => e.id));
-  const oneSided = list.filter(e => !e.slipRows || !e.countRows);
+  const found = new Set(list.map(e => e.jan));
+
+  // 検査数字が合わず、片方にしかないJANコードは、もう片方から似たものを探す
+  list.filter(e => stIsJanForm_(e.jan) && !stIsJan_(e.jan) && (!e.slipRows || !e.countRows)).forEach(e => {
+    list.forEach(o => {
+      if (!(e.slipRows ? o.countRows : o.slipRows) || !stLooksLike_(e.jan, o.jan)) return;
+      e.like.push(o.jan);
+      if (!o.slipRows || !o.countRows) o.like.push(e.jan);
+    });
+  });
 
   if (targets.length) {
-    list = list.filter(e => targets.includes(e.id));
+    list = list.filter(e => targets.includes(e.jan));
     targets.filter((t, i) => !found.has(t) && targets.indexOf(t) === i)
-      .forEach(id => list.push(Object.assign(empty(id), { absent: true })));
+      .forEach(jan => list.push(Object.assign(empty(jan), { absent: true })));
   }
 
   const rows = list.map(e => {
     const notes = [];
-    const unread = [
-      e.bookUnread && `「${ST.SLIP}」シートの帳票数`,
-      e.actualUnread && `「${ST.COUNT}」シートの数量`,
-    ].filter(Boolean);
     let verdict;
-    let diff = unread.length ? '' : e.actual - e.book;
     if (e.absent) {
       verdict = '照合不可';
-      diff = '';
-      notes.push('指定したIDがどちらのデータにもありません');
-    } else if (!e.id) {
+      notes.push('指定したJANコードがどちらのデータにもありません');
+    } else if (!e.jan) {
       verdict = '照合不可';
-      diff = '';
-      notes.push('IDが空欄の行です。IDを入れて、もう一度照合してください');
-    } else if (!e.countRows) {
-      verdict = '未カウント';
-    } else if (!e.slipRows) {
-      verdict = '帳票になし';
-      if (!full.test(e.id)) notes.push(`「${ST.CONFIG}」のIDの形式に合わないため、帳票から読み取れません`);
-    } else if (unread.length) {
+      notes.push(`「${ST.COUNT}」シートに、JANコードが空欄の行が${e.countRows}行あります`);
+    } else if (e.slipRows && e.countRows) {
+      verdict = '一致';
+    } else if (!stIsJanForm_(e.jan)) {
       verdict = '照合不可';
+      notes.push(`JANコード（${ST_JAN_FORM}）ではありません`);
     } else {
-      verdict = diff === 0 ? '一致' : diff < 0 ? '不足' : '過剰';
+      verdict = e.slipRows ? 'ハンディになし' : '帳票になし';
+      if (!stIsJan_(e.jan)) notes.push(ST_NOTE_CHECK);
     }
-    if (unread.length) notes.push(`${unread.join('と')}を数字に直して、もう一度照合してください`);
-    if (!e.absent && (!e.slipRows || !e.countRows)) {
-      const like = oneSided
-        .filter(o => o !== e && !!o.slipRows !== !!e.slipRows && stLookalike_(o.id) === stLookalike_(e.id))
-        .map(o => o.id);
-      if (like.length) notes.push(`似たID: ${like.join(', ')}（OCRの読み違いかもしれません）`);
-    }
+    const like = e.like.filter((jan, i) => e.like.indexOf(jan) === i);
+    if (like.length) notes.push(`似たJANコード: ${like.join(', ')}`);
+    if (e.jan && e.stocks.length > 1) notes.push(`理論在庫数が行によって違います（${e.stocks.join('、')}）`);
+    if (e.jan && e.badStock && cfg.cols.stock !== 0) notes.push(`「${ST.COUNT}」シートの理論在庫数が、空欄か数字以外です`);
     if (e.slipNotes.length) notes.push(`帳票の備考: ${e.slipNotes.join('、')}`);
-    if (e.slipRows > 1) notes.push(`帳票${e.slipRows}行の合計`);
+    if (e.jan && e.countRows > 1) notes.push(`ハンディに${e.countRows}行`);
+    if (e.slipRows > 1) notes.push(`帳票に${e.slipRows}回`);
     return {
-      id: e.id, name: e.name, verdict, diff, note: notes.join(' / '),
-      book: e.slipRows && !e.bookUnread ? e.book : '',
-      actual: e.countRows && !e.actualUnread ? e.actual : '',
+      jan: e.jan,
+      name: e.jan ? e.name : '',
+      stock: e.jan && e.stocks.length === 1 ? e.stocks[0] : '',
+      verdict,
+      note: notes.join(' / '),
     };
   });
   const rank = v => ST_VERDICTS.indexOf(v);
-  return rows.sort((a, b) =>
-    rank(a.verdict) - rank(b.verdict) ||
-    Math.abs(Number(b.diff)) - Math.abs(Number(a.diff)) ||
-    a.id.localeCompare(b.id));
+  return rows.sort((a, b) => rank(a.verdict) - rank(b.verdict) || a.jan.localeCompare(b.jan));
 }
 
 function stSummary_(rows) {
@@ -696,8 +728,10 @@ function stAppend_(name, rows) {
 function stWriteResult_(rows) {
   stClear_(ST.RESULT);
   stAppend_(ST.RESULT, rows);
-  stSheet_(ST.RESULT).getRange(2, 1, rows.length, 7)
-    .setBackgrounds(rows.map(r => Array(7).fill(ST_COLORS[r[5]] || null)));
+  const head = ST_HEAD[ST.RESULT];
+  const verdict = head.indexOf('判定');
+  stSheet_(ST.RESULT).getRange(2, 1, rows.length, head.length)
+    .setBackgrounds(rows.map(r => Array(head.length).fill(ST_COLORS[r[verdict]] || null)));
 }
 
 /** 文字列の列の書式を「書式なしテキスト」にする */
@@ -715,14 +749,18 @@ function stRemoveRows_(name, drop) {
   stAppend_(name, keep);
 }
 
-/** 以前の版の「状態」列が残っているシート */
-function stOldStatusSheets_() {
+/** シート名に付ける日時 */
+function stStamp_() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  return Object.keys(ST_OLD_STATUS_COL).filter(name => {
-    const s = ss.getSheetByName(name);
-    const col = ST_OLD_STATUS_COL[name];
-    return s && s.getMaxColumns() >= col && s.getRange(1, col).getValue() === '状態';
-  });
+  return Utilities.formatDate(new Date(), ss.getSpreadsheetTimeZone(), 'yyyyMMdd_HHmmss');
+}
+
+/** まだ使われていないシート名。使われていれば _2 などを付ける */
+function stFreeSheetName_(base) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let name = base;
+  for (let n = 2; ss.getSheetByName(name); n++) name = `${base}_${n}`;
+  return name;
 }
 
 function stClear_(name) {
@@ -782,8 +820,8 @@ function stLocked_(fn) {
   const lock = LockService.getDocumentLock();
   if (!lock.tryLock(30000)) throw new Error('ほかの人が操作中です。しばらくしてから、もう一度お試しください');
   try {
-    // 列の位置がずれたまま読み書きしないよう、どの操作でも先に取り除く
-    stOldStatusSheets_().forEach(name => stSheet_(name).deleteColumn(ST_OLD_STATUS_COL[name]));
+    // 列の並びが違うまま読み書きしないよう、どの操作でも先に入れ替える
+    if (stHasOldSheets_()) stSetAsideOldSheets_();
     const result = fn();
     SpreadsheetApp.flush();
     return result;

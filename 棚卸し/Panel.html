@@ -41,7 +41,7 @@
 <body>
 <section>
   <h2>1. ハンディのCSV</h2>
-  <p>複数選べます。同じIDは合計します。</p>
+  <p>JANコード・商品名・理論在庫数を取り込みます。複数選べます。</p>
   <label class="pick">CSVを選ぶ<input type="file" id="csv" accept=".csv,.txt,.tsv,text/csv" multiple></label>
   <p class="state" id="csvState" aria-live="polite"></p>
   <ul class="err" id="csvErrors" aria-live="polite"></ul>
@@ -49,7 +49,7 @@
 </section>
 <section>
   <h2>2. スキャンした帳票</h2>
-  <p>PDF・JPG・PNG・GIF。1ファイル2MB以下がおすすめです。</p>
+  <p>JANコードだけを読み取ります。PDF・JPG・PNG・GIF。1ファイル2MB以下がおすすめです。</p>
   <label class="pick">帳票を選ぶ<input type="file" id="slip" accept=".pdf,.jpg,.jpeg,.png,.gif,application/pdf,image/jpeg,image/png,image/gif" multiple></label>
   <p class="state" id="slipState" aria-live="polite"></p>
   <ul class="err" id="slipErrors" aria-live="polite"></ul>
@@ -58,7 +58,7 @@
 </section>
 <section>
   <h2>3. 照合</h2>
-  <p>取り込んだすべてのIDを照合します。データを直したら、もう一度押してください。失敗したときは、前の結果があれば残し、なければ取り込んだデータを消して最初の状態に戻します。</p>
+  <p>ハンディと帳票を、JANコードで照合します。データを直したら、もう一度押してください。失敗したときは、前の結果があれば残し、なければ取り込んだデータを消して最初の状態に戻します。</p>
   <button class="main" id="run">照合する</button>
   <div id="result" aria-live="polite"></div>
 </section>
@@ -200,11 +200,11 @@
     try {
       const r = await call('runReconcile');
       box.textContent = '';
-      // 照合対象IDで絞っているときは、全件ではないことをはっきり示す
+      // 照合対象JANで絞っているときは、全件ではないことをはっきり示す
       if (r.targets && r.targets.length) {
         const p = document.createElement('p');
         p.className = 'warn';
-        p.textContent = `照合対象ID（${r.targets.join(', ')}）だけを照合しました。全件に戻すときは「照合設定」の照合対象IDを空欄にしてください。`;
+        p.textContent = `照合対象JAN（${r.targets.join(', ')}）だけを照合しました。全件に戻すときは「照合設定」の照合対象JANを空欄にしてください。`;
         box.appendChild(p);
       }
       const t = document.createElement('table');
