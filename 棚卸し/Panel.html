@@ -40,16 +40,16 @@
 </head>
 <body>
 <section>
-  <h2>1. ハンディのCSV</h2>
-  <p>JANコード・商品名・理論在庫数を取り込みます。複数選べます。</p>
-  <label class="pick">CSVを選ぶ<input type="file" id="csv" accept=".csv,.txt,.tsv,text/csv" multiple></label>
-  <p class="state" id="csvState" aria-live="polite"></p>
-  <ul class="err" id="csvErrors" aria-live="polite"></ul>
-  <button class="link danger" id="csvClear" hidden>ハンディのデータをすべて消す</button>
+  <h2>1. ハンディのdatファイル（実在庫）</h2>
+  <p>JANコードかPLUコードと、実在庫数を取り込みます。複数選べます。</p>
+  <label class="pick">datファイルを選ぶ<input type="file" id="handy" accept=".dat,.txt" multiple></label>
+  <p class="state" id="handyState" aria-live="polite"></p>
+  <ul class="err" id="handyErrors" aria-live="polite"></ul>
+  <button class="link danger" id="handyClear" hidden>ハンディのデータをすべて消す</button>
 </section>
 <section>
-  <h2>2. スキャンした帳票</h2>
-  <p>JANコードだけを読み取ります。PDF・JPG・PNG・GIF。1ファイル2MB以下がおすすめです。</p>
+  <h2>2. スキャンした帳票（理論在庫）</h2>
+  <p>コード・商品名・理論在庫数を読み取ります。PDF・JPG・PNG・GIF。1ファイル2MB以下がおすすめです。</p>
   <label class="pick">帳票を選ぶ<input type="file" id="slip" accept=".pdf,.jpg,.jpeg,.png,.gif,application/pdf,image/jpeg,image/png,image/gif" multiple></label>
   <p class="state" id="slipState" aria-live="polite"></p>
   <ul class="err" id="slipErrors" aria-live="polite"></ul>
@@ -58,7 +58,7 @@
 </section>
 <section>
   <h2>3. 照合</h2>
-  <p>ハンディと帳票を、JANコードで照合します。データを直したら、もう一度押してください。失敗したときは、前の結果があれば残し、なければ取り込んだデータを消して最初の状態に戻します。</p>
+  <p>実在庫と理論在庫を、コードで照合して差を出します。データを直したら、もう一度押してください。失敗したときは、前の結果があれば残し、なければ取り込んだデータを消して最初の状態に戻します。</p>
   <button class="main" id="run">照合する</button>
   <div id="result" aria-live="polite"></div>
 </section>
@@ -83,8 +83,8 @@
 
   // 取込みの種類ごとの画面の部品。キーはサーバー側の「種類」と同じ
   const KINDS = {
-    'CSV': { input: 'csv', state: 'csvState', errors: 'csvErrors', clear: 'csvClear', label: 'ハンディ', fn: 'importHandyCsv' },
-    '帳票': { input: 'slip', state: 'slipState', errors: 'slipErrors', clear: 'slipClear', label: '帳票', fn: 'importSlipScan' },
+    'ハンディ': { input: 'handy', state: 'handyState', errors: 'handyErrors', clear: 'handyClear', fn: 'importHandyDat' },
+    '帳票': { input: 'slip', state: 'slipState', errors: 'slipErrors', clear: 'slipClear', fn: 'importSlipScan' },
   };
 
   // 取り込んだファイルの名前・件数・中身は出さない。出すのは、取込み済みかどうかと、失敗の理由だけ
@@ -100,9 +100,9 @@
   const isImported = kind => !$(KINDS[kind].clear).hidden;
 
   function showStatus(status) {
-    Object.entries({ 'CSV': status.csv, '帳票': status.slip }).forEach(([kind, files]) => {
+    Object.keys(KINDS).forEach(kind => {
       $(KINDS[kind].errors).textContent = '';
-      setImported(kind, files.length > 0);
+      setImported(kind, !!status[kind]);
     });
   }
 
@@ -135,7 +135,7 @@
 
   /** その種類の取込みデータをすべて消す */
   async function remove(kind) {
-    const what = `${KINDS[kind].label}のデータをすべて`;
+    const what = `${kind}のデータをすべて`;
     if (!await ask(`${what}消しますか？\nシートで直した内容も消えます。${KEEP}`)) return;
     await busy(async () => {
       try {
@@ -181,13 +181,13 @@
         }
       }
       setImported(kind, imported);
-      if (doubtful) showState(kind, '取込み済み。確認が必要な行は、照合結果の備考に出ます。');
+      if (doubtful) showState(kind, `取込み済み。確認が必要な行があります。「${kind}」シートを見てください。`);
       $(k.input).value = '';
     }));
   });
 
   $('run').addEventListener('click', async () => {
-    const missing = Object.keys(KINDS).filter(kind => !isImported(kind)).map(kind => KINDS[kind].label);
+    const missing = Object.keys(KINDS).filter(kind => !isImported(kind));
     if (missing.length === 1 && !await ask(
       `${missing[0]}がまだ取り込まれていません。\nこのまま照合して失敗すると、前の照合結果がない場合は、取り込んだデータがすべて消えます。`,
       '照合する')) return;
@@ -200,11 +200,11 @@
     try {
       const r = await call('runReconcile');
       box.textContent = '';
-      // 照合対象JANで絞っているときは、全件ではないことをはっきり示す
+      // 照合対象コードで絞っているときは、全件ではないことをはっきり示す
       if (r.targets && r.targets.length) {
         const p = document.createElement('p');
         p.className = 'warn';
-        p.textContent = `照合対象JAN（${r.targets.join(', ')}）だけを照合しました。全件に戻すときは「照合設定」の照合対象JANを空欄にしてください。`;
+        p.textContent = `照合対象コード（${r.targets.join(', ')}）だけを照合しました。全件に戻すときは「照合設定」の照合対象コードを空欄にしてください。`;
         box.appendChild(p);
       }
       const t = document.createElement('table');
@@ -231,7 +231,7 @@
     await busy(async () => {
       try {
         const name = await call('startNewStocktake');
-        showStatus({ csv: [], slip: [] });
+        showStatus({});
         showMessage('すべて消しました。' + (name ? `前回の結果は「${name}」に残しました。` : ''));
       } catch (e) { showMessage(msg(e), 'err'); }
     });
@@ -241,11 +241,11 @@
   async function start() {
     const s = await call('getStocktakeStatus');
     showStatus(s);
-    if (s.done || !(s.csv.length || s.slip.length)) return;
+    if (s.done || !Object.keys(KINDS).some(kind => s[kind])) return;
     if (!await ask('照合されていない取込みデータが残っています。\nハンディと帳票のデータを両方消して、最初から始めますか？作業の途中なら「続ける」を選んでください。', '消す', '続ける')) return;
     await busy(async () => {
       await call('startNewStocktake');
-      showStatus({ csv: [], slip: [] });
+      showStatus({});
       showMessage('すべて消しました。');
     });
   }
