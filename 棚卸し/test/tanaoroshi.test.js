@@ -188,6 +188,9 @@ const table = rows => ({
 const jan = body => body + (10 - [...body].reverse().reduce((n, d, i) => n + Number(d) * (i % 2 ? 1 : 3), 0) % 10) % 10;
 const J = n => jan('4912345670' + String(n).padStart(2, '0')); // J(1) = 4912345670014
 const J8 = '49123456';
+const P13 = '2100000012340'; // PULコード。JANコードの検査数字とは合わない
+const P14 = '28000000001234';
+const P15 = '280000000020101';
 const SAMPLE_ROWS = [
   ['コード', '商品名', '理論在庫数'],
   [J(1), 'ボールペン（黒）', '120'],
@@ -198,8 +201,8 @@ const SAMPLE_ROWS = [
   [J(6), '油性マーカー', '36'],
   [J(7), '封筒 長形3号', '1,200'],
   [J8, '養生テープ', '24'],
-  ['1234', 'りんご', '40'],
-  ['20101', 'みかん', '60'],
+  [P13, 'りんご', '40'],
+  [P15, 'みかん', '60'],
 ];
 const docOf = content => ({ body: { content: [{ sectionBreak: {} }, ...content] } });
 const SAMPLE_AS_TABLE = () => docOf([para('理論在庫表（サンプル）'), para('出力日 2026/12/26'), table(SAMPLE_ROWS)]);
@@ -265,8 +268,8 @@ const SAMPLE_PDF = 'sample_帳票.pdf';
 const EXPECTED_ALL = {
   '帳票になし': [J(10)],
   'ハンディになし': [J(6)],
-  '差異あり': ['20101', J(1), J(4)],
-  '一致': ['1234', J8, J(2), J(3), J(5), J(7)],
+  '差異あり': [P15, J(1), J(4)],
+  '一致': [P13, J8, J(2), J(3), J(5), J(7)],
 };
 const byCode = t => Object.fromEntries(t.result().map(x => [x.code, x]));
 const datOf = (...lines) => Buffer.from(lines.join('\r\n'));
@@ -326,7 +329,7 @@ test('全件: OCRが表でも1行ずつの文章でも、READMEの表どおり�
     const r = byCode(t);
     assert.deepEqual(r[J(1)], { code: J(1), name: 'ボールペン（黒）', theory: 120, actual: 118, diff: -2, verdict: '差異あり', note: '' });
     assert.deepEqual(r[J(2)], { code: J(2), name: 'A4コピー用紙 500枚', theory: 30, actual: 30, diff: 0, verdict: '一致', note: 'ハンディ2行の合計' });
-    assert.deepEqual(r['20101'], { code: '20101', name: 'みかん', theory: 60, actual: 58, diff: -2, verdict: '差異あり', note: '' });
+    assert.deepEqual(r[P15], { code: P15, name: 'みかん', theory: 60, actual: 58, diff: -2, verdict: '差異あり', note: '' });
     assert.deepEqual(r[J(6)], { code: J(6), name: '油性マーカー', theory: 36, actual: '', diff: '', verdict: 'ハンディになし', note: '' });
     assert.deepEqual(r[J(10)], { code: J(10), name: '', theory: '', actual: 5, diff: '', verdict: '帳票になし', note: '' });
   }
@@ -336,9 +339,9 @@ test('照合対象コード: 入れたものだけを照合する。どちらに
   const t = setup();
   t.dat(HANDY);
   t.slip(SAMPLE_PDF);
-  t.setConfig('照合対象コード', `${J(1)}、1234、${J(99)}`);
-  assert.deepEqual(plain(t.ctx.runReconcile()).targets, [J(1), '1234', J(99)]);
-  assert.deepEqual(t.result().map(r => [r.code, r.verdict]), [[J(99), '照合不可'], [J(1), '差異あり'], ['1234', '一致']]);
+  t.setConfig('照合対象コード', `${J(1)}、${P13}、${J(99)}`);
+  assert.deepEqual(plain(t.ctx.runReconcile()).targets, [J(1), P13, J(99)]);
+  assert.deepEqual(t.result().map(r => [r.code, r.verdict]), [[J(99), '照合不可'], [J(1), '差異あり'], [P13, '一致']]);
 });
 
 test('数量やコードを読めない行: 除外せず、差を推測せずに「照合不可」と備考を出す', () => {
@@ -378,7 +381,7 @@ test('読み違い: 検査数字が合わないJANコードも照合し、似た
   t.ctx.runReconcile();
   const x = byCode(t);
   assert.equal(x[wrong].verdict, 'ハンディになし');
-  assert.equal(x[wrong].note, `最後の1桁（検査数字）が合いません。読み違いかもしれません / 似たコード: ${J(1)}`);
+  assert.equal(x[wrong].note, `最後の1桁がJANコードの検査数字と合いません。PULコードでなければ、読み違いかもしれません / 似たコード: ${J(1)}`);
   assert.deepEqual([x[J(1)].verdict, x[J(1)].note], ['帳票になし', `似たコード: ${wrong}`]);
 
   t.ss.sheet('帳票').getRange(2, 1).setValues([[J(1)]]);
@@ -391,10 +394,22 @@ test('読み違い: 検査数字が合わないJANコードも照合し、似た
   assert.equal(t.result().length, 2);
 });
 
+test('PULコード: JANコードの検査数字と合わない13桁も、読み違いとして扱わない。似たコードは備考に出す', () => {
+  const near = P15.slice(0, 8) + '7' + P15.slice(9);
+  const t = setup({ ocr: () => docOf([para(`${P13} りんご 40`), para(`${near} みかん 60`), para(`${P14} なし 5`)]) });
+  assert.deepEqual([t.slip(SAMPLE_PDF).warn, t.dat('a.dat', datOf(`${P13},40`, `${P15},60`)).warn], [false, false]);
+  t.ctx.runReconcile();
+  const x = byCode(t);
+  assert.deepEqual([x[P13].verdict, x[P13].note], ['一致', '']);
+  assert.deepEqual([x[P14].verdict, x[P14].note], ['ハンディになし', '']);
+  assert.deepEqual([x[near].verdict, x[near].note], ['ハンディになし', `似たコード: ${P15}`]);
+  assert.deepEqual([x[P15].verdict, x[P15].note.startsWith(`似たコード: ${near}`)], ['帳票になし', true]);
+});
+
 // ───────────── 帳票の読み取り ─────────────
 
-test('帳票: JANコードだけを見分け、日付・電話番号・伝票番号は読まない', () => {
-  const find = line => plain(vm.runInContext('stFindJans_', setup().ctx)(line)).map(h => h.jan);
+test('帳票: JANコードとPULコードを見分け、日付・電話番号・伝票番号は読まない', () => {
+  const find = line => plain(vm.runInContext('stFindCodes_', setup().ctx)(line, { min: 13, max: 15 })).map(h => h.code);
   const [a, b] = [J(1), J(2)];
   for (const [line, expected] of [
     [`${a} ボールペン 120`, [a]],
@@ -419,14 +434,20 @@ test('帳票: JANコードだけを見分け、日付・電話番号・伝票番
     ['発行日 20261226 2026/12/26 2026-12-26', []],
     ['TEL 03-1234-5678 090-1234-5678 〒491-2345', []],
     ['伝票番号 49123457', []], // 8桁は検査数字が合うものだけ
-    ['14912345670014', []], // 14桁
+    ['14912345670014', ['14912345670014']], // 14桁はPULコード。中の13桁だけを取り出さない
+    [`${P13} りんご ${P14}`, [P13, P14]],
+    [`PUL${P15} みかん 60`, [P15]],
+    [`IIl${P15}`, [P15]],
+    ['T12345678901234', []],
+    ['1234567890123456', []], // 16桁
+    ['出力 20261226090100', []], // 日時の14桁
     ['1,234,567,890,123円', []],
     ['', []],
   ]) assert.deepEqual(find(line), expected, line);
 });
 
 test('帳票の文章: 1行からコード・商品名・理論在庫数を取り出す', () => {
-  const read = line => plain(vm.runInContext('stParseSlip_', setup().ctx)([line], { min: 4, max: 6 })).map(r => [r.code, r.name, r.stock, r.many]);
+  const read = line => plain(vm.runInContext('stParseSlip_', setup().ctx)([line], { min: 13, max: 15 })).map(r => [r.code, r.name, r.stock, r.many]);
   const [a, b] = [J(1), J(2)];
   for (const [line, expected] of [
     [`${a} ボールペン（黒） 1,200`, [[a, 'ボールペン（黒）', 1200, false]]],
@@ -437,13 +458,11 @@ test('帳票の文章: 1行からコード・商品名・理論在庫数を取�
     [`${a} ペン 100 12`, [[a, 'ペン', 12, true]]], // 単価などが混ざるときは知らせる
     [`${a} クリップ 500枚`, [[a, 'クリップ 500枚', '', false]]], // 入り数を在庫数と取り違えない
     [`${a}\t封筒 3\t7\t${b}\tのり\t8`, [[a, '封筒 3', 7, false], [b, 'のり', 8, false]]],
-    ['1234 りんご 40', [['1234', 'りんご', 40, false]]],
-    ['2 PLU:20101 みかん 60', [['20101', 'みかん', 60, false]]],
-    ['PUL 1234 りんご 40', [['1234', 'りんご', 40, false]]],
+    [`${P13} りんご 40`, [[P13, 'りんご', 40, false]]],
+    [`2 PUL:${P15} みかん 60`, [[P15, 'みかん', 60, false]]],
+    [`みかん PULコード ${P14} 60`, [[P14, 'みかん', 60, false]]],
+    ['1234 りんご 40', []], // 短い数字はコードとして読まない
     ['2026/12/26 棚卸 1', []],
-    ['2026年12月26日 1', []],
-    ['1234 りんご', []],
-    ['123 りんご 40', []], // 桁数が範囲の外
     ['合計 1200', []],
   ]) assert.deepEqual(read(line), expected, line);
 });
@@ -457,10 +476,10 @@ test('帳票の表: 見出しから列を選ぶ。順番が違っても、単価
   assert.deepEqual(rows(
     ['No', '商品名', 'JANコード', '単価', '理論在庫数', '理論在庫金額'],
     ['1', 'ペン', `|||| ${J(1)}`, '100', '12個', '1,200'],
-    ['2', 'みかん', '1234', '80', '3', '240'],
+    ['2', 'みかん', P15, '80', '3', '240'],
     ['', '合計', '', '', '15', '1,440'],
-  ), [[J(1), 'ペン', 12, ''], ['1234', 'みかん', 3, '']]);
-  assert.deepEqual(rows(['商品コード', 'JAN', '品名', '数量'], ['5555', J(1), 'ペン', '2'], ['5556', '欠け', '針', '3']),
+  ), [[J(1), 'ペン', 12, ''], [P15, 'みかん', 3, '']]);
+  assert.deepEqual(rows(['商品コード', 'JAN', '品名', '数量'], [P14, J(1), 'ペン', '2'], [P14, '欠け', '針', '3']),
     [[J(1), 'ペン', 2, ''], ['', '針', 3, 'コードを読めません']]);
 });
 
@@ -470,7 +489,7 @@ test('帳票が縦に読まれたとき: 対応がはっきりしていればつ
     t.slip(SAMPLE_PDF);
     return slips(t).map(r => r.slice(0, 3));
   };
-  const [a, b, c] = [J(1), J(2), J(3)];
+  const [a, b, c] = [J(1), P15, P13];
   const want = [[a, 'ペン', 1], [b, '紙 5枚', 2], [c, '針', 3]];
   assert.deepEqual(read(a, 'ペン', '1', b, '紙 5枚', '2', c, '針', '3', '合計 6'), want);
   assert.deepEqual(read(a, 'ペン 1', b, '紙 5枚 2', c, '針 3'), want);
@@ -503,10 +522,14 @@ test('dat: 区切り文字でも固定長でも、コードと実在庫数の位
   assert.deepEqual(pick('日付,コード,数量', `20261226,"${J(1)}","12"`, `20261226,"${J8}","3"`), want);
   assert.deepEqual(pick(`${J(1)},"ペン,黒",12,20261226`, `${J8},"テープ",3,20261226`), want);
   assert.deepEqual(pick(`${J(1)} 12`, '', `${J8} 3\u001a`), want);
-  assert.deepEqual(pick('1234,12', '5678,3'), [['1234', 12], ['5678', 3]]);
+  assert.deepEqual(pick(`${P13},12`, `${P14},3`, `${P15},4`), [[P13, 12], [P14, 3], [P15, 4]]);
+  assert.deepEqual(pick(`${P13}  12`, `${P15}  4`), [[P13, 12], [P15, 4]]);
+  assert.deepEqual(pick(`20261226090100,${P14},12`, `20261226090105,${P15},4`), [[P14, 12], [P15, 4]]); // 14桁の日時をコードと間違えない
+  assert.deepEqual(pick(`${P15},${J(1)},12`, `${P14},${J(2)},3`), [[J(1), 12], [J(2), 3]]); // 両方の列があればJANコード
+  assert.deepEqual(pick(`${J(1)}000012`, `${J(2)}000003`), [[J(1), 12], [J(2), 3]]);
   const t = setup();
   t.dat('test/sample_固定長.dat');
-  assert.deepEqual(counted(t), [[J(1), 118], [J(2), 30], [J8, 24], ['1234', 40], [J(3), 15]]);
+  assert.deepEqual(counted(t), [[J(1), 118], [J(2), 30], [J8, 24], [P15, 40], [J(3), 15]]);
 });
 
 test('dat: 位置は「照合設定」で変えられる', () => {
@@ -520,9 +543,9 @@ test('dat: 位置は「照合設定」で変えられる', () => {
   assert.deepEqual(pick(at(3, 2), `7,12,${J(1)}`), [[J(1), 12]]);
   assert.deepEqual(pick(at('3-15', '16-19'), `AB${J(1)}001299`), [[J(1), 12]]);
   assert.deepEqual(pick(at('', 0), J(1), J(1)), [[J(1), 1], [J(1), 1]]); // 1行を1個と数える
-  assert.deepEqual(pick({ 'PLUの桁数': '3' }, '123,5'), [['123', 5]]);
+  assert.deepEqual(pick({ 'PULの桁数': '10' }, '1234567890,5'), [['1234567890', 5]]);
   const t = setup();
-  for (const [label, bad] of [['datのコードの位置', ['0', 'x', '1.5', '9-3', '0-3']], ['datの在庫数の位置', ['x', '-1']], ['PLUの桁数', ['x', '6-4']]]) {
+  for (const [label, bad] of [['datのコードの位置', ['0', 'x', '1.5', '9-3', '0-3']], ['datの在庫数の位置', ['x', '-1']], ['PULの桁数', ['x', '15-13', '4-6']]]) {
     for (const v of bad) {
       t.setConfig(label, v);
       assert.throws(() => t.dat(HANDY), new RegExp(label), `${label}=${v}`);
@@ -537,6 +560,9 @@ test('dat: 位置が1つに決まらないときは推測せず、どの設定�
     [[`12,${J(1)}`], /在庫数の位置が分かりません。「照合設定」シートの「datの在庫数の位置」/],
     [[`${J(1)},12,0901`], /在庫数の位置/],
     [['1234,5678'], /コードの位置/],
+    [[`${J(1)}000012`, `${P15}000004`], /コードの位置/], // 桁の違うコードが詰めて並ぶ。15桁を途中で切らない
+    [[`${P15}000004`], /コードの位置/],
+    [[`${P13},${P14},5`], /コードの位置/],
     [[`${J(1)}00012020261226`], /在庫数の位置/],
     [['ABC,1'], /コードの位置/],
     [[''], /コードの位置/],

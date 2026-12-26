@@ -6,7 +6,7 @@
  *   スキャンPDF → OCR →「帳票」シート（理論在庫）─┘
  *
  * ハンディからはコードと実在庫数を、帳票からはコード・商品名・理論在庫数を取り出す。
- * コードは JANコード か PLUコード（店独自の短い番号）。差は「実在庫数 − 理論在庫数」。
+ * コードは JANコード か PULコード（13〜15桁の数字）。差は「実在庫数 − 理論在庫数」。
  * 読み取りがあやしい行も除外せず、備考で知らせる。
  *
  * 照合に失敗したときは、前の照合結果があれば結果も取込みデータもそのまま残し、
@@ -46,7 +46,7 @@ const ST_KIND_SHEETS = { [ST.COUNT]: [ST.COUNT], [ST.SLIP]: [ST.SLIP, ST.RAW] };
 
 /** 自動で付ける備考。シートで値を直せば当てはまらなくなるので、照合のときは今の値から付け直す */
 const ST_NOTE = {
-  check: '最後の1桁（検査数字）が合いません。読み違いかもしれません',
+  check: '最後の1桁がJANコードの検査数字と合いません。PULコードでなければ、読み違いかもしれません',
   code: 'コードを読めません',
   name: '商品名を読めません',
   stock: '理論在庫数を読めません',
@@ -56,11 +56,11 @@ const ST_NOTE_MANY = '数字が複数あり、最後の数字を理論在庫数�
 /** 1ファイルの上限。パネル側と同じ値にする */
 const ST_MAX_BYTES = 20 * 1024 * 1024;
 
-const ST_CFG = { targets: '照合対象コード', plu: 'PLUの桁数', code: 'datのコードの位置', stock: 'datの在庫数の位置' };
+const ST_CFG = { targets: '照合対象コード', pul: 'PULの桁数', code: 'datのコードの位置', stock: 'datの在庫数の位置' };
 
 const ST_DEFAULTS = [
   [ST_CFG.targets, '', '空欄=全件。絞るときは 4912345670014,1234 のようにカンマ区切り'],
-  [ST_CFG.plu, '4-6', '4-6 は4〜6桁。5 は5桁だけ。0 = PLUコードを使わない'],
+  [ST_CFG.pul, '13-15', '13-15 は13〜15桁。15 は15桁だけ。0 = PULコードを使わない。空欄は 13-15 と同じ'],
   [ST_CFG.code, '', '空欄=自動。3 = 区切られた3列目。13-25 = 13文字目から25文字目（固定長のとき）'],
   [ST_CFG.stock, '', '空欄=自動。書き方は上と同じ。0 = 在庫数の列がなく、1行を1個と数える'],
 ];
@@ -158,10 +158,12 @@ function stConfig_() {
   };
   const code = position(ST_CFG.code);
   if (code === 0) throw new Error(`「${ST.CONFIG}」シートの「${ST_CFG.code}」は、空欄か1以上にしてください`);
-  const plu = range(ST_CFG.plu, '4-6 か、5 ');
+  const digits = range(ST_CFG.pul, '13-15 か、15 ') || { a: 13, b: 15 };
+  // 8桁以下は、日付や数量と見分けられない
+  if (digits.a && digits.a < 9) throw new Error(`「${ST.CONFIG}」シートの「${ST_CFG.pul}」は、9桁以上にしてください`);
   return {
     targets: get(ST_CFG.targets).split(/[,、\s]+/).map(stNormCode_).filter(String),
-    plu: plu && plu.a ? { min: plu.a, max: plu.b || plu.a } : null,
+    pul: digits.a ? { min: digits.a, max: digits.b || digits.a } : null,
     code,
     stock: position(ST_CFG.stock),
   };
@@ -178,24 +180,24 @@ function importHandyDat(file) {
     if (text.indexOf('\uFFFD') >= 0) text = blob.getDataAsString('Shift_JIS');
     const rows = stParseDat_(text, cfg);
     stAppend_(ST.COUNT, rows.map(r => [r.code, r.stock, r.raw, name, r.line]));
-    return { count: rows.length, doubtful: rows.filter(r => stCodeNote_(r.code, cfg.plu) || r.stock === '').length };
+    return { count: rows.length, doubtful: rows.filter(r => stCodeNote_(r.code, cfg.pul) || r.stock === '').length };
   });
 }
 
 /** @param {{name:string, base64:string}} file 帳票のPDFか画像。種類はファイルの中身で判定する */
 function importSlipScan(file) {
   return stImport_(ST.SLIP, file, (bytes, name) => {
-    const { plu } = stConfig_();
+    const { pul } = stConfig_();
     const mime = stSniffMime_(bytes);
     if (!mime) throw new Error('PDF・JPEG・PNG・GIF 以外は取り込めません（拡張子ではなく中身で判定しています）');
     const lines = stOcrLines_(Utilities.newBlob(bytes, mime, name));
     if (!lines.length) throw new Error('文字を読み取れませんでした。解像度や向きを確認してください');
 
-    const items = stParseSlip_(lines, plu);
+    const items = stParseSlip_(lines, pul);
     const codes = lines.map(() => []);
     items.forEach(r => codes[r.line].push(r.code));
     stAppend_(ST.RAW, lines.map((t, i) => [name, i + 1, codes[i].join(' / '), t]));
-    const rows = items.map(r => [r.code, r.name, r.stock, lines[r.line], name, stSlipNotes_(r, plu).join(' / ')]);
+    const rows = items.map(r => [r.code, r.name, r.stock, lines[r.line], name, stSlipNotes_(r, pul).join(' / ')]);
     stAppend_(ST.SLIP, rows);
     return {
       count: rows.length,
@@ -444,16 +446,24 @@ function stIsJan_(code) {
   return sum % 10 === 0;
 }
 
-function stIsPlu_(code, plu) {
-  return !!plu && /^\d+$/.test(code) && code.length >= plu.min && code.length <= plu.max;
+function stIsPul_(code, pul) {
+  return !!pul && /^\d+$/.test(code) && code.length >= pul.min && code.length <= pul.max;
 }
 
-/** コードの問題点。問題がなければ空文字 */
-function stCodeNote_(code, plu) {
+/** 20261226090100 のような日時か。14桁のPULコードと見分ける */
+function stIsStamp_(code) {
+  return /^20\d\d(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])([01]\d|2[0-3])[0-5]\d[0-5]\d$/.test(code);
+}
+
+/**
+ * コードの問題点。問題がなければ空文字。
+ * 検査数字が合わない13桁は、PULコードとして正しい。国内のJANコード（45・49）に見えるものだけ、念のため知らせる
+ */
+function stCodeNote_(code, pul) {
   if (stIsJan_(code)) return '';
+  if (stIsPul_(code, pul) && !/^4[59]\d{11}$/.test(code)) return '';
   if (stIsJanForm_(code)) return ST_NOTE.check;
-  if (stIsPlu_(code, plu)) return '';
-  return code ? 'JANコードでもPLUコードでもありません' : ST_NOTE.code;
+  return code ? 'JANコードでもPULコードでもありません' : ST_NOTE.code;
 }
 
 /** 在庫数として読めれば数値（マイナスと小数も可）、読めなければ空文字 */
@@ -485,8 +495,8 @@ function stParseDat_(text, cfg) {
     line: r.line,
   }));
   if (rows.length && !/\d/.test(rows[0].code) && (pos.stock === 0 || rows[0].stock === '')) rows.shift(); // 見出し
-  if (!rows.some(r => stIsJanForm_(r.code) || stIsPlu_(r.code, cfg.plu))) {
-    throw new Error(`JANコードもPLUコードも見つかりません。「${ST.CONFIG}」シートの「${ST_CFG.code}」と「${ST_CFG.plu}」を確認してください`);
+  if (!rows.some(r => stIsJanForm_(r.code) || stIsPul_(r.code, cfg.pul))) {
+    throw new Error(`JANコードもPULコードも見つかりません。「${ST.CONFIG}」シートの「${ST_CFG.code}」と「${ST_CFG.pul}」を確認してください`);
   }
   return rows;
 }
@@ -502,20 +512,23 @@ function stDatLayout_(lines, marked, cfg) {
 
   let { code, stock } = cfg;
   if (!code && even) {
-    const score = cols.map(c => lines.filter(r => stIsJan_(stNormCode_(r.cells[c]))).length);
-    const best = Math.max(...score);
-    const plu = cols.filter(c => most(r => stIsPlu_(r.cells[c] || '', cfg.plu)));
-    if (best) code = { col: score.indexOf(best) };
-    else if (plu.length === 1) code = { col: plu[0] };
+    const value = (r, c) => stNormCode_(r.cells[c]);
+    const isCode = v => stIsJan_(v) || (stIsPul_(v, cfg.pul) && !stIsStamp_(v));
+    const score = cols.map(c => lines.filter(r => isCode(value(r, c))).length);
+    let hits = cols.filter(c => score[c] * 2 > lines.length);
+    if (!hits.length) hits = cols.filter(c => score[c] > 0 && score[c] === Math.max(...score));
+    // JANコードの列とPULコードの列が両方あれば、JANコードの列を使う
+    if (hits.length > 1) hits = hits.filter(c => most(r => stIsJan_(value(r, c))));
+    if (hits.length === 1) code = { col: hits[0] };
   }
-  if (!code && !marked) code = stFixedJan_(lines);
+  if (!code && !marked) code = stFixedCode_(lines);
   if (!code) throw unknown(ST_CFG.code);
 
   if (stock === null && code.col !== undefined) {
-    // コードより右にある、日付でない数字の列。左の列は端末番号などと区別できないので使わない
+    // コードより右にある、日付や別のコードでない数字の列。左の列は端末番号などと区別できないので使わない
     const right = cols.filter(c => c > code.col && most(r => {
       const v = r.cells[c] || '';
-      return stStock_(v) !== '' && !/^20\d{6}$/.test(v);
+      return stStock_(v) !== '' && !/^(20\d{6}|\d{9,})$/.test(v);
     }));
     if (right.length === 1) stock = { col: right[0] };
   } else if (stock === null && most(r => /^[+-]?\d{1,6}$/.test(r.raw.slice(code.to).trim()))) {
@@ -525,18 +538,28 @@ function stDatLayout_(lines, marked, cfg) {
   return { code, stock };
 }
 
-/** 固定長の行で、正しいJANコードがいちばん多く並ぶ位置を探す。国内のJANコード（45・49）を重く数える */
-function stFixedJan_(lines) {
+/**
+ * 固定長の行で、コードの始まりと終わりを探す。正しいJANコードがいちばん多く並ぶ位置を始まりとし、
+ * 短いコードを埋めた空白から終わりを決める。桁数の違うコードを途中で切らないよう、決め手がなければ null を返す
+ */
+function stFixedCode_(lines) {
+  const isJanAt = (raw, i) => /^\d{13}$/.test(raw.slice(i, i + 13)) && stIsJan_(raw.slice(i, i + 13));
   const score = [];
   lines.forEach(({ raw }) => {
     for (let i = 0; i + 13 <= raw.length; i++) {
-      const v = raw.slice(i, i + 13);
-      if (/^\d{13}$/.test(v) && stIsJan_(v)) score[i] = (score[i] || 0) + (/^4[59]/.test(v) ? 3 : 1);
+      if (isJanAt(raw, i)) score[i] = (score[i] || 0) + (/^4[59]/.test(raw.slice(i)) ? 3 : 1); // 国内のJANコードを重く数える
     }
   });
   const best = score.reduce((a, b) => Math.max(a, b), 0);
-  const hits = Object.keys(score).filter(i => score[i] === best).map(Number);
-  return hits.length === 1 ? { from: hits[0], to: hits[0] + 13 } : null;
+  const starts = Object.keys(score).filter(i => score[i] === best).map(Number);
+  if (starts.length !== 1) return null;
+  const from = starts[0];
+  const jans = lines.filter(r => isJanAt(r.raw, from)).length;
+  const ends = new Set(lines.map(r => r.raw.slice(from).match(/^\d+ +(?=\S)/)).filter(Boolean).map(m => from + m[0].length));
+  if (!ends.size) return jans === lines.length ? { from, to: from + 13 } : null;
+  const [to] = ends;
+  const whole = lines.every(r => /^\d+ *$/.test(r.raw.slice(from, to)));
+  return ends.size === 1 && to >= from + 13 && whole && jans * 2 > lines.length ? { from, to } : null;
 }
 
 // ───────────────────────── 帳票 ─────────────────────────
@@ -565,7 +588,7 @@ function stSlipHead_(cells) {
  * コードと商品名と数量が別々の行に分かれていても、対応がはっきりしていればつなぐ
  * @return {{code:string, name:string, stock:(number|string), many:boolean, line:number}[]}
  */
-function stParseSlip_(lines, plu) {
+function stParseSlip_(lines, pul) {
   const items = [];
   const flow = []; // 表の外の行。item か text か num のどれか1つを持つ
   let head = null;
@@ -576,15 +599,15 @@ function stParseSlip_(lines, plu) {
       head = newHead;
     } else if (head && cells.length === head.width) {
       const inCols = head.codes.map(c => cells[c]);
-      const code = inCols.map(c => (stFindJans_(c)[0] || {}).jan).find(Boolean) ||
-        inCols.map(stNormCode_).find(c => stIsPlu_(c, plu)) || '';
+      const code = inCols.map(c => (stFindCodes_(c, pul)[0] || {}).code).find(Boolean) ||
+        inCols.map(stNormCode_).find(c => stIsPul_(c, pul)) || '';
       const name = cells[head.name];
       const stock = stStock_(cells[head.stock].replace(/\s*(個|本|枚|箱|袋|冊|点|台|缶|ケース)$/, ''));
       if (code || (name && stock !== '' && !ST_TOTAL.test(name))) {
         items.push({ code, name, stock, many: false, line: i });
       }
     } else {
-      const hits = stLineItems_(line, plu).map(r => Object.assign(r, { line: i }));
+      const hits = stLineItems_(line, pul).map(r => Object.assign(r, { line: i }));
       items.push(...hits);
       if (hits.length) flow.push(...hits.map(item => ({ item })));
       else if (stStock_(line) !== '') flow.push({ num: stStock_(line) });
@@ -596,23 +619,15 @@ function stParseSlip_(lines, plu) {
 }
 
 /** 1行の文章から、コードごとに商品名と数量を取り出す */
-function stLineItems_(line, plu) {
-  const hits = stFindJans_(line);
-  if (hits.length) {
-    return hits.map(({ jan, at, end }, i) => {
-      const item = Object.assign({ code: jan }, stTail_(line.slice(end, i + 1 < hits.length ? hits[i + 1].at : undefined)));
-      // 商品名がコードの左にある帳票。バーコードの線が化けた文字と区別するため、日本語があるものだけ
-      const left = i ? '' : line.slice(0, at).replace(/^\s*\d{1,3}\s+/, '').trim().replace(/\s+/g, ' ');
-      if (!item.name && /[ぁ-んァ-ヶ一-龠ｦ-ﾟ]/.test(left)) item.name = left.replace(/\s*(JAN|EAN)(コード)?[:：]?$/i, '');
-      return item;
-    });
-  }
-  // PLUコードは短く、ほかの数字と紛れるので、行の先頭にあって商品名と数量がそろうときだけ読む
-  const m = line.match(/^(?:\d{1,3}\s+)?(?:(?:PLU|PUL)(?:コード)?[:：\s]*)?([\d０-９]+)\s+(.+)$/i);
-  const code = m ? stNormCode_(m[1]) : '';
-  if (!stIsPlu_(code, plu)) return [];
-  const tail = stTail_(m[2]);
-  return /\p{L}/u.test(tail.name) && tail.stock !== '' ? [Object.assign({ code }, tail)] : [];
+function stLineItems_(line, pul) {
+  const hits = stFindCodes_(line, pul);
+  return hits.map(({ code, at, end }, i) => {
+    const item = Object.assign({ code }, stTail_(line.slice(end, i + 1 < hits.length ? hits[i + 1].at : undefined)));
+    // 商品名がコードの左にある帳票。バーコードの線が化けた文字と区別するため、日本語があるものだけ
+    const left = i ? '' : line.slice(0, at).replace(/^\s*\d{1,3}\s+/, '').trim().replace(/\s+/g, ' ');
+    if (!item.name && /[ぁ-んァ-ヶ一-龠ｦ-ﾟ]/.test(left)) item.name = left.replace(/\s*(JAN|EAN|PUL|PLU)(コード)?[:：]?$/i, '');
+    return item;
+  });
 }
 
 /** 「商品名 数量」を分ける。末尾に数字が続くときは最後を数量とし、many で知らせる */
@@ -663,9 +678,9 @@ function stJoinLines_(flow) {
 }
 
 /** 帳票の行に付ける備考 */
-function stSlipNotes_(r, plu) {
+function stSlipNotes_(r, pul) {
   return [
-    stCodeNote_(r.code, plu),
+    stCodeNote_(r.code, pul),
     !r.name && ST_NOTE.name,
     r.stock === '' && ST_NOTE.stock,
     r.many && ST_NOTE_MANY,
@@ -673,29 +688,31 @@ function stSlipNotes_(r, plu) {
 }
 
 /**
- * 1行からJANコードと、その位置を左から順に取り出す。
- * 13桁の数字は、検査数字が合わなくても読み違いの可能性があるので取り出す。
+ * 1行からJANコードとPULコードを、その位置と一緒に左から順に取り出す。
+ * 13桁の数字は、検査数字が合わなくてもPULコードか読み違いなので取り出す。
  * 区切られた数字や8桁の数字は、ほかの番号と区別するため、検査数字などで確かめてから取り出す
  */
-function stFindJans_(line) {
+function stFindCodes_(line, pul) {
   // 位置がずれないよう、1文字ずつ同じ長さのまま置き換える
   const same = m => '#'.repeat(m.length);
   let rest = String(line).replace(/[^\u0000-\u007f]/g, c => (c.normalize('NFKC').length === 1 ? c.normalize('NFKC') : c))
-    .replace(/[‐‑‒–—―−]/g, '-').replace(/(JAN|EAN)(?=\d)/gi, '   ');
-  // 13桁の法人番号と、インボイスの登録番号（T＋13桁）はJANコードではない
+    .replace(/[‐‑‒–—―−]/g, '-').replace(/(JAN|EAN|PUL|PLU)(?=\d)/gi, '   ');
+  // 13桁の法人番号と、インボイスの登録番号（T＋13桁）は商品のコードではない
   rest = rest.replace(/(法人番号|登録番号)[^\dT]{0,4}T? ?\d(?:[ -]?\d){12}(?!\d)/gi, same);
   const hits = [];
   const take = (re, ok) => {
     rest = rest.replace(re, (m, at) => {
-      const jan = m.replace(/\D/g, '');
-      if (!ok(jan)) return m;
-      hits.push({ jan, at, end: at + m.length });
+      const code = m.replace(/\D/g, '');
+      if (!ok(code)) return m;
+      hits.push({ code, at, end: at + m.length });
       return same(m); // 同じ数字を2回取り出さない
     });
   };
   take(/(?<!\d)4[59]\d{11}(?!\d)/g, stIsJan_); // バーコードの線が文字に化けて、番号にくっついていてもよい
   take(/(?<![A-Z\d]|(?<![A-Z])T )\d{13}(?![A-Z\d])/gi, () => true);
-  take(/(?<![A-Z\d])\d \d{6} \d{6}(?![A-Z\d])/gi, jan => stIsJan_(jan) || /^4[59]/.test(jan)); // バーコードの下の数字の並び
+  // 桁の区切りは見ない。I と l は、バーコードの線が化けた文字とみなす
+  if (pul) take(new RegExp(`(?<![A-HJKM-Z\\d.,-])\\d{${pul.min},${pul.max}}(?![A-Z\\d-]|[.,]\\d)`, 'gi'), code => !stIsStamp_(code));
+  take(/(?<![A-Z\d])\d \d{6} \d{6}(?![A-Z\d])/gi, code => stIsJan_(code) || /^4[59]/.test(code)); // バーコードの下の数字の並び
   take(/(?<![A-Z\d])4[ -]?[59](?:[ -]?\d){11}(?![A-Z\d])/gi, stIsJan_);
   take(/(?<![A-Z\d.,-])4[59]\d\d ?\d{4}(?![A-Z\d-]|[.,]\d)/gi, stIsJan_);
   return hits.sort((a, b) => a.at - b.at);
@@ -725,7 +742,7 @@ function stLooksLike_(a, b) {
  * 実在庫数は同じコードの行を足す（棚ごとに数えるため）。理論在庫数は商品ごとの値なので足さない
  */
 function stReconcile_(slips, counts, cfg) {
-  const { targets, plu } = cfg;
+  const { targets, pul } = cfg;
   const map = new Map();
   const entry = code => {
     if (!map.has(code)) map.set(code, { code, name: '', theories: [], actuals: [], slipRows: 0, countRows: 0, notes: [], like: [] });
@@ -752,32 +769,32 @@ function stReconcile_(slips, counts, cfg) {
   });
 
   let list = [...map.values()];
-  // 検査数字が合わず、片方にしかないJANコードは、もう片方から似たものを探す
-  list.filter(e => stCodeNote_(e.code, plu) === ST_NOTE.check && (!e.slipRows || !e.countRows)).forEach(e => {
-    list.forEach(o => {
-      if (!(e.slipRows ? o.countRows : o.slipRows) || !stLooksLike_(e.code, o.code)) return;
-      if (!e.like.includes(o.code)) e.like.push(o.code);
-      if ((!o.slipRows || !o.countRows) && !o.like.includes(e.code)) o.like.push(e.code);
-    });
-  });
+  // 片方にしかないコードどうしで、似たものを探す。両方とも正しいJANコードなら、別の商品なので知らせない
+  const slipOnly = list.filter(e => e.code && !e.countRows);
+  const countOnly = list.filter(e => e.code && !e.slipRows);
+  slipOnly.forEach(a => countOnly.forEach(b => {
+    if (!stLooksLike_(a.code, b.code) || (stIsJan_(a.code) && stIsJan_(b.code))) return;
+    a.like.push(b.code);
+    b.like.push(a.code);
+  }));
   if (targets.length) {
     targets.forEach(entry);
     list = [...map.values()].filter(e => targets.includes(e.code));
   }
 
   const rank = r => ST_VERDICTS.indexOf(r.verdict);
-  return list.map(e => stJudge_(e, plu)).sort((a, b) => rank(a) - rank(b) || a.code.localeCompare(b.code));
+  return list.map(e => stJudge_(e, pul)).sort((a, b) => rank(a) - rank(b) || a.code.localeCompare(b.code));
 }
 
 /** 1つのコードの判定・差・備考 */
-function stJudge_(e, plu) {
+function stJudge_(e, pul) {
   const { code, slipRows, countRows } = e;
   const round = n => Math.round(n * 1000) / 1000; // 小数の足し算の誤差を消す
   const theory = e.theories.length === 1 ? e.theories[0] : '';
   const actual = code && countRows && !e.actuals.includes('') ? round(e.actuals.reduce((a, b) => a + b, 0)) : '';
   const both = slipRows > 0 && countRows > 0;
   const diff = both && theory !== '' && actual !== '' ? round(actual - theory) : '';
-  const codeNote = stCodeNote_(code, plu);
+  const codeNote = stCodeNote_(code, pul);
   const notes = [];
   let verdict;
   if (!slipRows && !countRows) {
